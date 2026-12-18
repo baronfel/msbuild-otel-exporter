@@ -1,4 +1,4 @@
-﻿namespace msbuild.otel
+namespace msbuild.otel
 
 open Microsoft.Build.Logging.StructuredLogger
 open System
@@ -28,9 +28,19 @@ module Ingest =
 
     let start (a: Activity) = a.Start()
 
+    /// Controls which signals the build walk exports.
+    type ExportSettings =
+        { MinimumDuration: TimeSpan
+          Traces: bool
+          /// Receives diagnostics as log records. It is null when logs are disabled.
+          Logger: Microsoft.Extensions.Logging.ILogger }
+
     // Failed spans stay visible even when they are shorter than the threshold.
-    let inline private shouldExport (minimum: TimeSpan) x failed =
-        failed || endTime x - startTime x >= minimum
+    let inline private shouldExport (settings: ExportSettings) x failed =
+        settings.Traces
+        && (failed
+            || endTime x - startTime x
+               >= settings.MinimumDuration)
 
     let inline tag name (value: obj) (a: Activity) = a.AddTag(name, value)
 
@@ -211,6 +221,11 @@ module Ingest =
 
         activity
 
+    // Diagnostics are recorded after the owner span starts, so log records use the nearest exported span.
+    let private recordDiagnostics settings (index: BuildIndex) (node: TreeNode) fallbackTime =
+        for diagnostic in index.Diagnostics node do
+            BuildSignals.recordDiagnostic settings.Logger diagnostic fallbackTime
+
     // Only well-known global properties are exported because arbitrary /p: values can contain secrets.
     let internal projectGlobalProperties =
         [ "Configuration", "msbuild.project.configuration"
@@ -306,9 +321,9 @@ module Ingest =
         Activity.Current <- a
         a
 
-    let rec private logImport minimum e (i: Import) =
+    let rec private logImport settings e (i: Import) =
         use iActivity =
-            if shouldExport minimum e false then
+            if shouldExport settings e false then
                 MyActivitySource.CreateActivity("MSBuild Import", ActivityKind.Internal)
                 |> rawFilePath i.ImportedProjectFilePath
                 |> lineNumber i
@@ -321,13 +336,13 @@ module Ingest =
                 null
 
         if i.HasChildren then
-            logChildImports minimum e i.Children
+            logChildImports settings e i.Children
 
         ()
 
-    and private logNoImport minimum e (i: NoImport) =
+    and private logNoImport settings e (i: NoImport) =
         use iActivity =
-            if shouldExport minimum e false then
+            if shouldExport settings e false then
                 let activity =
                     MyActivitySource.CreateActivity("MSBuild Import", ActivityKind.Internal)
                     |> sourceFilePath i
@@ -353,20 +368,20 @@ module Ingest =
                 null
 
         if i.HasChildren then
-            logChildImports minimum e i.Children
+            logChildImports settings e i.Children
 
         ()
 
-    and private logChildImports minimum e (nodes: IList<BaseNode>) =
+    and private logChildImports settings e (nodes: IList<BaseNode>) =
         for import in nodes do
             match import with
-            | :? Import as i -> logImport minimum e i
-            | :? NoImport as ni -> logNoImport minimum e ni
+            | :? Import as i -> logImport settings e i
+            | :? NoImport as ni -> logNoImport settings e ni
             | _ -> printfn $"unknown node type {import.TypeName}"
 
-    let private logEvaluation minimum (index: BuildIndex) (e: ProjectEvaluation) =
+    let private logEvaluation settings (index: BuildIndex) (e: ProjectEvaluation) =
         use eActivity =
-            if shouldExport minimum e (index.FirstError e).IsSome then
+            if shouldExport settings e (index.FirstError e).IsSome then
                 MyActivitySource.CreateActivity("MSBuild Project Evaluation", ActivityKind.Internal)
                 |> addTimeBounds e
                 |> sourceFilePath e
@@ -379,8 +394,11 @@ module Ingest =
             else
                 null
 
+        BuildSignals.recordEvaluation e
+        recordDiagnostics settings index e e.StartTime
+
         if e.ImportsFolder.HasChildren then
-            logChildImports minimum e e.ImportsFolder.Children
+            logChildImports settings e e.ImportsFolder.Children
 
         eActivity
         |> Option.ofObj
@@ -391,7 +409,7 @@ module Ingest =
         { StartTime: System.DateTime
           EndTime: System.DateTime }
 
-    let private logEvaluations minimum index (e: NamedNode) =
+    let private logEvaluations settings index (e: NamedNode) =
         let evaluations =
             e.Children
             |> Seq.choose (function
@@ -413,7 +431,7 @@ module Ingest =
                   EndTime = lastEval.EndTime }
 
             use evalActivity =
-                if shouldExport minimum bounds false then
+                if shouldExport settings bounds false then
                     MyActivitySource.CreateActivity("MSBuild Evaluation", ActivityKind.Internal)
                     |> addTimeBounds bounds
                     |> start
@@ -421,7 +439,7 @@ module Ingest =
                     null
 
             evaluations
-            |> Seq.choose (logEvaluation minimum index)
+            |> Seq.choose (logEvaluation settings index)
             |> Map.ofSeq
         else
             Map.empty
@@ -491,7 +509,7 @@ module Ingest =
                 | _ -> None)
 
 
-    let rec private logTask minimum (index: BuildIndex) evaluations (t: Target) (task: TargetTask) =
+    let rec private logTask settings (index: BuildIndex) evaluations (t: Target) (task: TargetTask) =
         use tActivity =
             match task with
             | Task task ->
@@ -500,7 +518,7 @@ module Ingest =
 
                 let error = index.FirstError task
 
-                if shouldExport minimum task error.IsSome then
+                if shouldExport settings task error.IsSome then
                     let activity =
                         MyActivitySource.CreateActivity("MSBuild Task", ActivityKind.Internal)
                         |> addTimeBounds task
@@ -536,7 +554,7 @@ module Ingest =
                     { StartTime = t.StartTime + TimeSpan.FromTicks 1
                       EndTime = t.StartTime + TimeSpan.FromTicks 2 }
 
-                if shouldExport minimum fakeBounds false then
+                if shouldExport settings fakeBounds false then
                     MyActivitySource.CreateActivity("MSBuild Task", ActivityKind.Internal)
                     |> setType NodeType.Task
                     |> tag "msbuild.task.name" details.Name
@@ -551,13 +569,16 @@ module Ingest =
 
         match task with
         | Task task ->
+            BuildSignals.recordTask task (index.FirstError task).IsSome
+            recordDiagnostics settings index task task.StartTime
+
             for project in index.NestedProjects task do
-                logProject minimum index evaluations project
+                logProject settings index evaluations project
         | SkippedTask _ -> ()
 
-    and private logTarget minimum (index: BuildIndex) evaluations (t: Target) =
+    and private logTarget settings (index: BuildIndex) evaluations (t: Target) =
         use tActivity =
-            if shouldExport minimum t (not t.Skipped && not t.Succeeded) then
+            if shouldExport settings t (not t.Skipped && not t.Succeeded) then
                 let activity =
                     MyActivitySource.CreateActivity("MSBuild Target", ActivityKind.Internal)
                     |> addTimeBounds t
@@ -583,11 +604,19 @@ module Ingest =
                 activity |> addDiagnosticEvents index t |> start
             else
                 null
+
+        BuildSignals.recordTarget
+            t
+            (if t.Skipped then "skip"
+             elif not t.Succeeded then "failure"
+             else "success")
+
+        recordDiagnostics settings index t t.StartTime
         // todo: log inputs as tags?
         for task in t.Tasks do
-            logTask minimum index evaluations t task
+            logTask settings index evaluations t task
 
-    and private logProject minimum (index: BuildIndex) (evaluations: Map<int, string * ActivityContext>) (p: Project) =
+    and private logProject settings (index: BuildIndex) (evaluations: Map<int, string * ActivityContext>) (p: Project) =
         let failedTarget =
             p.Targets
             |> Seq.tryFind (fun target -> not target.Succeeded && not target.Skipped)
@@ -595,7 +624,7 @@ module Ingest =
         let projectError = index.FirstError p
 
         use projectActivity =
-            if shouldExport minimum p (failedTarget.IsSome || projectError.IsSome) then
+            if shouldExport settings p (failedTarget.IsSome || projectError.IsSome) then
                 let links =
                     match Map.tryFind p.EvaluationId evaluations with
                     | Some (path, context) when
@@ -652,12 +681,15 @@ module Ingest =
                 activity |> addDiagnosticEvents index p |> start
             else
                 null
+
+        BuildSignals.recordProject p (failedTarget.IsSome || projectError.IsSome)
+        recordDiagnostics settings index p p.StartTime
         // todo: log items as tags?
         // todo: log properties as tags?
         for target in p.Targets do
-            logTarget minimum index evaluations target
+            logTarget settings index evaluations target
 
-    let private logExecution minimum index evaluations (p: Project seq) =
+    let private logExecution settings index evaluations (p: Project seq) =
         let projects = p |> Seq.toArray
 
         if projects.Length > 0 then
@@ -669,7 +701,7 @@ module Ingest =
                   EndTime = lastExec.EndTime }
 
             use execActivity =
-                if shouldExport minimum bounds false then
+                if shouldExport settings bounds false then
                     MyActivitySource.CreateActivity("MSBuild Execution", ActivityKind.Internal)
                     |> addTimeBounds bounds
                     |> start
@@ -677,20 +709,28 @@ module Ingest =
                     null
 
             for project in projects do
-                logProject minimum index evaluations project
+                logProject settings index evaluations project
 
         ()
 
-    /// Exports the build. Spans shorter than minimumDuration are omitted unless they failed.
-    /// Their descendants become children of the nearest exported ancestor.
-    let upload (context: BuildContext) (minimumDuration: TimeSpan) (b: Build) =
+    /// Exports the build. Spans shorter than the minimum duration are omitted unless they failed.
+    /// Their descendants become children of the nearest exported ancestor. Metrics and logs include every node.
+    let upload (context: BuildContext) (settings: ExportSettings) (b: Build) =
         let index = BuildIndex b
-        use rootActivity = activityForBuild context index b
 
-        let evaluations = logEvaluations minimumDuration index b.EvaluationFolder
+        use rootActivity =
+            if settings.Traces then
+                activityForBuild context index b
+            else
+                null
+
+        BuildSignals.recordBuild b
+        recordDiagnostics settings index b b.StartTime
+
+        let evaluations = logEvaluations settings index b.EvaluationFolder
 
         logExecution
-            minimumDuration
+            settings
             index
             evaluations
             (b.Children

@@ -1,11 +1,12 @@
-﻿open msbuild.otel
+open msbuild.otel
 
 open OpenTelemetry.Exporter
 open System
 open System.CommandLine
 open System.IO
 
-let root = RootCommand("Exports OpenTelemetry spans from MSBuild binary logs.")
+let root =
+    RootCommand("Exports OpenTelemetry traces, metrics, and logs from MSBuild binary logs.")
 
 let fileArgument = Argument<FileInfo>("logFile")
 fileArgument.Description <- "The MSBuild binary log to parse"
@@ -18,12 +19,12 @@ serviceNameOption.DefaultValueFactory <- fun _ -> "msbuild"
 root.Options.Add serviceNameOption
 
 let consoleOption = Option<bool>("--console", [||])
-consoleOption.Description <- "Log the emitted spans to the console"
+consoleOption.Description <- "Write the exported telemetry to the console."
 consoleOption.Arity <- ArgumentArity.Zero
 root.Options.Add consoleOption
 
 let oltpEndpointOption = Option<string>("--oltp-endpoint", [||])
-oltpEndpointOption.Description <- "The OpenTelemetry endpoint to use for the spans."
+oltpEndpointOption.Description <- "The OTLP endpoint to export telemetry to."
 oltpEndpointOption.Arity <- ArgumentArity.ExactlyOne
 root.Options.Add oltpEndpointOption
 
@@ -57,6 +58,39 @@ let minimumDuration (parseResult: ParseResult) (option: Option<string>) =
 let minimumDurationOption = createMinimumDurationOption ()
 root.Options.Add minimumDurationOption
 
+let createSignalOption name signal =
+    let option = Option<bool>($"--{name}", [||])
+    option.Description <- $"Export {signal}. Use '--{name} false' to disable them. The default is true."
+    option.Arity <- ArgumentArity.ZeroOrOne
+    option.DefaultValueFactory <- fun _ -> true
+    option
+
+type SignalOptions =
+    { Traces: Option<bool>
+      Metrics: Option<bool>
+      Logs: Option<bool> }
+
+    static member Create() =
+        { Traces = createSignalOption "traces" "trace spans"
+          Metrics = createSignalOption "metrics" "duration and diagnostic metrics"
+          Logs = createSignalOption "logs" "errors and warnings as log records" }
+
+    member x.AddTo(command: Command) =
+        command.Options.Add x.Traces
+        command.Options.Add x.Metrics
+        command.Options.Add x.Logs
+
+    member x.Signals(parseResult: ParseResult) : Signals =
+        { Traces = parseResult.GetValue x.Traces
+          Metrics = parseResult.GetValue x.Metrics
+          Logs = parseResult.GetValue x.Logs }
+
+let signalOptions = SignalOptions.Create()
+signalOptions.AddTo root
+
+let noSignalsError =
+    "Traces, metrics, and logs are all disabled. Enable at least one signal."
+
 
 let version =
     string (
@@ -66,8 +100,12 @@ let version =
 
 root.SetAction (fun parseResult ->
     let filePath = parseResult.GetRequiredValue fileArgument
+    let signals = signalOptions.Signals parseResult
 
-    if not filePath.Exists then
+    if not signals.Any then
+        Console.Error.WriteLine noSignalsError
+        1
+    elif not filePath.Exists then
         Console.Error.WriteLine($"MSBuild binary log '{filePath.FullName}' does not exist.")
         1
     else
@@ -85,19 +123,18 @@ root.SetAction (fun parseResult ->
                 |> Option.ofObj
                 |> Option.defaultValue [||]
 
-            let configureOtlp =
-                Action<OtlpExporterOptions> (fun o ->
-                    o.Endpoint <- Uri(parseResult.GetValue oltpEndpointOption)
-                    o.Headers <- String.concat "," oltpHeaders)
+            let configureOtlp (o: OtlpExporterOptions) =
+                o.Endpoint <- Uri(parseResult.GetValue oltpEndpointOption)
+                o.Headers <- String.concat "," oltpHeaders
 
-            use provider =
-                Export.createProvider buildContext serviceName version useConsole useOtlp configureOtlp
+            use exporters =
+                Export.create buildContext signals serviceName version useConsole useOtlp configureOtlp
 
             match FilteredReplay.read filePath.FullName with
             | Ok build ->
                 minimumDuration parseResult minimumDurationOption
                 |> Option.defaultValue TimeSpan.Zero
-                |> fun minimum -> Export.upload buildContext provider minimum build
+                |> fun minimum -> Export.upload buildContext exporters minimum build
 
                 0
             | Error message ->
@@ -109,7 +146,7 @@ let logger =
     Command("logger", "Print the MSBuild logger argument for the bundled OpenTelemetry logger.")
 
 let loggerConsoleOption = Option<bool>("--console", [||])
-loggerConsoleOption.Description <- "Export spans to the console instead of OTLP."
+loggerConsoleOption.Description <- "Export telemetry to the console instead of OTLP."
 logger.Options.Add loggerConsoleOption
 let loggerMinimumDurationOption = createMinimumDurationOption ()
 logger.Options.Add loggerMinimumDurationOption
@@ -118,13 +155,20 @@ let loggerProfileEvaluationOption = Option<bool>("--profile-evaluation", [||])
 loggerProfileEvaluationOption.Description <- "Ask MSBuild to profile project evaluation. This slows evaluation."
 
 logger.Options.Add loggerProfileEvaluationOption
+let loggerSignalOptions = SignalOptions.Create()
+loggerSignalOptions.AddTo logger
 root.Subcommands.Add logger
 
 logger.SetAction (fun parseResult ->
     let assemblyPath =
         Path.Combine(AppContext.BaseDirectory, "logger", "msbuild.otel.dll")
 
-    if not (File.Exists assemblyPath) then
+    let signals = loggerSignalOptions.Signals parseResult
+
+    if not signals.Any then
+        Console.Error.WriteLine noSignalsError
+        1
+    elif not (File.Exists assemblyPath) then
         Console.Error.WriteLine($"The bundled logger was not found at '{assemblyPath}'. Reinstall the msbsl-otel tool.")
         1
     elif
@@ -144,7 +188,12 @@ logger.SetAction (fun parseResult ->
               | Some minimum -> $"{SpanDuration.LoggerParameterName}={SpanDuration.formatMilliseconds minimum}"
               | None -> ()
               if parseResult.GetValue loggerProfileEvaluationOption then
-                  "ProfileEvaluation" ]
+                  "ProfileEvaluation"
+              if not signals.Traces then
+                  "Traces=false"
+              if not signals.Metrics then
+                  "Metrics=false"
+              if not signals.Logs then "Logs=false" ]
             |> List.map (fun parameter -> ";" + parameter)
             |> String.concat ""
 

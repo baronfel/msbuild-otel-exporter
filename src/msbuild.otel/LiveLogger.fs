@@ -11,12 +11,14 @@ type private LoggerSubscription =
       Construction: Construction
       Context: BuildContext
       UseConsole: bool
-      MinimumDuration: TimeSpan }
+      MinimumDuration: TimeSpan
+      Signals: Signals }
 
 type private LoggerParameters =
     { UseConsole: bool
       MinimumDuration: TimeSpan
-      ProfileEvaluation: bool }
+      ProfileEvaluation: bool
+      Signals: Signals }
 
 module private LoggerParameters =
     [<Literal>]
@@ -25,7 +27,7 @@ module private LoggerParameters =
     let parse (parameters: string) =
         let invalid (value: string) =
             LoggerException(
-                $"Invalid OpenTelemetry logger parameter '{value}'. Use 'console', '{ProfileEvaluation}', or '{SpanDuration.LoggerParameterName}=<milliseconds>', separated by ';'."
+                $"Invalid OpenTelemetry logger parameter '{value}'. Use 'console', '{ProfileEvaluation}', '{SpanDuration.LoggerParameterName}=<milliseconds>', 'Traces=<true|false>', 'Metrics=<true|false>', or 'Logs=<true|false>', separated by ';'."
             )
 
         let parameters =
@@ -38,28 +40,46 @@ module private LoggerParameters =
                     ||| StringSplitOptions.TrimEntries
                 )
 
-        (({ UseConsole = false
-            MinimumDuration = TimeSpan.Zero
-            ProfileEvaluation = false }: LoggerParameters),
-         parameters)
-        ||> Array.fold (fun settings parameter ->
-            if parameter.Equals("console", StringComparison.OrdinalIgnoreCase) then
-                { settings with UseConsole = true }
-            elif parameter.Equals(ProfileEvaluation, StringComparison.OrdinalIgnoreCase) then
-                { settings with ProfileEvaluation = true }
-            else
-                match parameter.Split('=', 2, StringSplitOptions.TrimEntries) with
-                | [| name; value |] when
-                    name.Equals
-                        (
-                            SpanDuration.LoggerParameterName,
-                            StringComparison.OrdinalIgnoreCase
-                        )
-                    ->
-                    match SpanDuration.tryParseMilliseconds value with
-                    | Some duration -> { settings with MinimumDuration = duration }
-                    | None -> raise (invalid parameter)
-                | _ -> raise (invalid parameter))
+        let named (expected: string) (name: string) =
+            name.Equals(expected, StringComparison.OrdinalIgnoreCase)
+
+        let enabled parameter (value: string) =
+            match Boolean.TryParse value with
+            | true, enabled -> enabled
+            | _ -> raise (invalid parameter)
+
+        let settings =
+            (({ UseConsole = false
+                MinimumDuration = TimeSpan.Zero
+                ProfileEvaluation = false
+                Signals = Signals.All }: LoggerParameters),
+             parameters)
+            ||> Array.fold (fun settings parameter ->
+                if parameter.Equals("console", StringComparison.OrdinalIgnoreCase) then
+                    { settings with UseConsole = true }
+                elif parameter.Equals(ProfileEvaluation, StringComparison.OrdinalIgnoreCase) then
+                    { settings with ProfileEvaluation = true }
+                else
+                    match parameter.Split('=', 2, StringSplitOptions.TrimEntries) with
+                    | [| name; value |] when named SpanDuration.LoggerParameterName name ->
+                        match SpanDuration.tryParseMilliseconds value with
+                        | Some duration -> { settings with MinimumDuration = duration }
+                        | None -> raise (invalid parameter)
+                    | [| name; value |] when named "Traces" name ->
+                        { settings with Signals = { settings.Signals with Traces = enabled parameter value } }
+                    | [| name; value |] when named "Metrics" name ->
+                        { settings with Signals = { settings.Signals with Metrics = enabled parameter value } }
+                    | [| name; value |] when named "Logs" name ->
+                        { settings with Signals = { settings.Signals with Logs = enabled parameter value } }
+                    | _ -> raise (invalid parameter))
+
+        if not settings.Signals.Any then
+            raise (
+                LoggerException
+                    "The OpenTelemetry logger parameters disable traces, metrics, and logs. Enable at least one."
+            )
+
+        settings
 
 type LiveLogger() =
     inherit Logger(Verbosity = LoggerVerbosity.Diagnostic)
@@ -113,7 +133,8 @@ type LiveLogger() =
                   Construction = construction
                   Context = context
                   UseConsole = parameters.UseConsole
-                  MinimumDuration = parameters.MinimumDuration }
+                  MinimumDuration = parameters.MinimumDuration
+                  Signals = parameters.Signals }
 
     override _.Shutdown() =
         match subscription with
@@ -132,13 +153,14 @@ type LiveLogger() =
 
                 let version = string (typeof<LiveLogger>.Assembly.GetName().Version)
 
-                use provider =
-                    Export.createProvider
+                use exporters =
+                    Export.create
                         active.Context
+                        active.Signals
                         serviceName
                         version
                         active.UseConsole
                         (not active.UseConsole)
                         ignore
 
-                Export.upload active.Context provider active.MinimumDuration active.Construction.Build
+                Export.upload active.Context exporters active.MinimumDuration active.Construction.Build

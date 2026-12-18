@@ -12,8 +12,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Console exporters write spans, log records, and metrics in one stream. Split the stream so that span checks do not read other records.
+function Get-Spans($Output) {
+    @(($Output -split '(?m)(?=^(?:Activity\.TraceId:|LogRecord\.Timestamp:|Resource associated with Metrics:|Metric Name:))') |
+        Where-Object { $_ -match '^Activity\.TraceId:' })
+}
+
 function Assert-NestedTelemetry($Output) {
-    $spans = $Output -split '(?m)(?=^Activity\.TraceId:)'
+    $spans = Get-Spans $Output
     $projectSpans = @($spans | Where-Object { $_ -match '(?m)^Activity\.DisplayName:[ \t]+MSBuild Project[ \t]*\r?$' })
     $evaluationSpans = $spans | Where-Object { $_ -match '(?m)^Activity\.DisplayName:[ \t]+MSBuild Project Evaluation[ \t]*\r?$' }
     if ($projectSpans.Count -ne 2) {
@@ -48,7 +54,7 @@ function Assert-NestedTelemetry($Output) {
 }
 
 function Assert-CompilerTelemetry($Output) {
-    $compiler = ($Output -split '(?m)(?=^Activity\.TraceId:)') |
+    $compiler = (Get-Spans $Output) |
         Where-Object { $_ -match 'msbuild\.task\.name:\s+Csc\b' } |
         Select-Object -First 1
     foreach ($expected in @(
@@ -64,8 +70,33 @@ function Assert-CompilerTelemetry($Output) {
     }
 }
 
+function Assert-SignalTelemetry($Output) {
+    $log = ($Output -split '(?m)(?=^(?:Activity\.TraceId:|LogRecord\.Timestamp:|Resource associated with Metrics:|Metric Name:))') |
+        Where-Object { $_ -match '^LogRecord\.Timestamp:' } |
+        Where-Object { $_ -match 'LogRecord\.EventName:\s+msbuild\.warning\b' } |
+        Select-Object -First 1
+    if (-not $log -or $log -notmatch 'msbuild\.diagnostic\.code:\s+MSB9998\b' -or $log -notmatch 'LogRecord\.Severity:\s+Warn\b') {
+        throw "The warning was not exported as a log record.`n$Output"
+    }
+    if ($log -notmatch 'LogRecord\.SpanId:\s+(\S+)') {
+        throw "The warning log record has no span ID.`n$Output"
+    }
+    $spanId = $Matches[1]
+    $warningTask = (Get-Spans $Output) |
+        Where-Object { $_ -match 'msbuild\.task\.name:\s+Warning\b' } |
+        Select-Object -First 1
+    if ($warningTask -notmatch "Activity\.SpanId:\s+$spanId\b") {
+        throw "The warning log record does not correlate with the Warning task span.`n$Output"
+    }
+    foreach ($metric in 'msbuild.build.duration', 'msbuild.evaluation.duration', 'msbuild.project.duration', 'msbuild.target.duration', 'msbuild.task.duration', 'msbuild.diagnostics') {
+        if ($Output -notmatch "Metric Name: $([regex]::Escape($metric)),") {
+            throw "The output is missing the '$metric' metric.`n$Output"
+        }
+    }
+}
+
 function Assert-RestoreTelemetry($Output, $NoOp) {
-    $restore = ($Output -split '(?m)(?=^Activity\.TraceId:)') |
+    $restore = (Get-Spans $Output) |
         Where-Object { $_ -match 'msbuild\.task\.name:\s+RestoreTask\b' } |
         Select-Object -First 1
     $expectedPatterns = @(
@@ -87,7 +118,7 @@ function Assert-RestoreTelemetry($Output, $NoOp) {
 }
 
 function Assert-EvaluationProfile($Output) {
-    $evaluation = ($Output -split '(?m)(?=^Activity\.TraceId:)') |
+    $evaluation = (Get-Spans $Output) |
         Where-Object { $_ -match '(?m)^Activity\.DisplayName:[ \t]+MSBuild Project Evaluation[ \t]*\r?$' } |
         Select-Object -First 1
     foreach ($expected in @(
@@ -104,7 +135,7 @@ function Assert-EvaluationProfile($Output) {
 }
 
 function Assert-DiagnosticOwner($Output, $Kind, $TaskName, $Code) {
-    $owners = @(($Output -split '(?m)(?=^Activity\.TraceId:)') |
+    $owners = @((Get-Spans $Output) |
         Where-Object { $_ -match "msbuild\.$Kind \[" -and $_ -match "msbuild\.diagnostic\.code:\s+$Code\b" })
     if ($owners.Count -ne 1 -or $owners[0] -notmatch "msbuild\.task\.name:\s+$TaskName\b") {
         throw "Expected one '$Kind' event for $Code on the '$TaskName' task span.`n$Output"
@@ -328,6 +359,22 @@ try {
         throw "The tool did not print the expected logger argument with a duration threshold: $thresholdDeclaration"
     }
 
+    $signalDeclaration = & $executable logger --console --traces false --logs false
+    if ($LASTEXITCODE -ne 0 -or "$signalDeclaration" -cne "$expectedDeclaration;console;Traces=false;Logs=false") {
+        throw "The tool did not print the expected logger argument with disabled signals: $signalDeclaration"
+    }
+
+    $output = (& $executable $binlog --traces false --metrics false --logs false 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $output -notlike '*Enable at least one signal*') {
+        throw "The tool accepted a request that disables every signal.`n$output"
+    }
+
+    $metricsOnlyOutput = (& $executable $binlog --console --traces false --logs false 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $metricsOnlyOutput -match '(?m)^(Activity|LogRecord)\.' -or
+        $metricsOnlyOutput -notmatch 'Metric Name: msbuild\.task\.duration\b') {
+        throw "Replay with only metrics enabled did not export only metrics.`n$metricsOnlyOutput"
+    }
+
     $output = (& $executable $binlog --console --min-span-duration-ms -1 2>&1 | Out-String)
     if ($LASTEXITCODE -eq 0 -or $output -notlike '*must be a non-negative number of milliseconds*') {
         throw "The tool accepted a negative duration threshold.`n$output"
@@ -440,12 +487,13 @@ try {
     }
     Assert-DiagnosticOwner $replayedFailureOutput 'error' 'Error' 'MSB9999'
 
-    $thresholdFailureOutput = (& dotnet msbuild $fixture -t:FailingTask -nr:false "$consoleDeclaration;MinSpanDurationMs=1e9" 2>&1 | Out-String)
-    $thresholdSpans = @($thresholdFailureOutput -split '(?m)(?=^Activity\.TraceId:)' |
+    $thresholdFailureOutput = (& dotnet msbuild $fixture -t:FailingTask -nr:false "$consoleDeclaration;MinSpanDurationMs=1e9;Metrics=false;Logs=false" 2>&1 | Out-String)
+    $thresholdSpans = @(Get-Spans $thresholdFailureOutput |
         Where-Object { $_ -match '(?m)^Activity\.DisplayName:' })
     $failedTask = @($thresholdSpans | Where-Object { $_ -match 'msbuild\.task\.name:\s+Error\b' })
     if ($thresholdSpans.Count -ne 4 -or $failedTask.Count -ne 1 -or $failedTask[0] -notmatch 'StatusCode:\s+Error\b' -or
-        $thresholdFailureOutput -match 'DisplayName:\s+MSBuild (Project )?Evaluation\b') {
+        $thresholdFailureOutput -match 'DisplayName:\s+MSBuild (Project )?Evaluation\b' -or
+        $thresholdFailureOutput -match '(?m)^(LogRecord\.|Metric Name:)') {
         throw "A duration threshold must keep only the build span and failed project, target, and task spans.`n$thresholdFailureOutput"
     }
 
@@ -489,12 +537,14 @@ try {
     }
 
     Assert-DiagnosticOwner $nestedOutput 'warning' 'Warning' 'MSB9998'
+    Assert-SignalTelemetry $nestedOutput
     $replayedNestedOutput = (& $executable $nestedBinlog --console 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) {
         throw "Nested fixture replay failed with exit code $LASTEXITCODE.`n$replayedNestedOutput"
     }
     Assert-NestedTelemetry $replayedNestedOutput
     Assert-DiagnosticOwner $replayedNestedOutput 'warning' 'Warning' 'MSB9998'
+    Assert-SignalTelemetry $replayedNestedOutput
 
     $compilerFixture = Join-Path $extractPath 'CompilerSmoke.csproj'
     Copy-Item (Join-Path $PSScriptRoot 'CompilerSmoke.csproj'), (Join-Path $PSScriptRoot 'CompilerSmoke.cs') -Destination $extractPath

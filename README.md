@@ -10,7 +10,7 @@
 
 ## About
 
-This project exports MSBuild spans to OpenTelemetry. The Native AOT tool reads binary logs and includes a managed logger for live builds.
+This project exports MSBuild builds to OpenTelemetry as traces, metrics, and logs. The Native AOT tool reads binary logs and includes a managed logger for live builds.
 
 ## Getting Started
 
@@ -26,13 +26,14 @@ Install the tool with `dotnet tool install --global msbuild.otel.harness`.
 
 ### Export from a binary log
 
-Run `msbsl-otel build.binlog --console` to export spans to the console.
+Run `msbsl-otel build.binlog --console` to export telemetry to the console.
 Use `msbsl-otel --help` for all options:
 
-* `--console`, to emit spans to stdout
-* `--oltp-endpoint <endpoint>`, to emit spans to an OTLP-compatible instance
+* `--console`, to emit telemetry to stdout
+* `--oltp-endpoint <endpoint>`, to emit telemetry to an OTLP-compatible instance
 * `--oltp-header <oltp=header>`, to emit additional headers to an OTLP-compatible instance (for example authentication headers)
 * `--min-span-duration-ms <milliseconds>`, to omit short spans (see [Span duration threshold](#span-duration-threshold))
+* `--traces <true|false>`, `--metrics <true|false>`, and `--logs <true|false>`, to select signals (see [Signals](#signals))
 
 The exporter uses StructuredLogger's filtered binary log reader. It requires MSBuild
 binary log format version 18 or later and rejects truncated logs or unreadable records.
@@ -55,13 +56,25 @@ Bash:
 dotnet build "$(msbsl-otel logger --console)"
 ```
 
-The logger collects build events in memory and exports spans when the build ends. It does not need a binary log.
+The logger collects build events in memory and exports telemetry when the build ends. It does not need a binary log.
 Omit `--console` to export through OTLP. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to select the collector.
 The logger also reads `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_SERVICE_NAME`.
 Set `TRACEPARENT` and, optionally, `TRACESTATE` to link exported spans to a W3C trace.
 For live builds that rewrite those variables, set `MSBUILD_OTEL_TRACEPARENT` and optionally `MSBUILD_OTEL_TRACESTATE` to preserve the caller's parent context.
 The tool adds CI and VCS resource attributes when it detects GitHub Actions or Azure Pipelines.
 For other CI systems, set their resource attributes with `OTEL_RESOURCE_ATTRIBUTES`.
+
+### Signals
+
+The tool and the logger export traces, metrics, and logs by default. Disable a signal with one of these methods:
+
+* For binary log replay, use `--traces false`, `--metrics false`, or `--logs false`.
+* For a live build, use the same options with `msbsl-otel logger`. The command adds `Traces=false`, `Metrics=false`, or `Logs=false` to the logger parameters.
+
+You must enable at least one signal.
+The span duration threshold applies only to traces. Metrics and logs include every evaluation, project, target, task, and diagnostic.
+A log record refers to the span of its diagnostic owner. If the exporter omits that span, the log record refers to the nearest exported ancestor.
+When `--oltp-endpoint` is set, all enabled signals use that endpoint.
 
 ### Span duration threshold
 
@@ -89,7 +102,7 @@ Replay cannot add profiler data to a binary log that MSBuild recorded without pr
 
 ## Exported data
 
-Live builds and binary log replay export traces from the `msbuild` instrumentation scope. All spans have the `Internal` kind.
+Live builds and binary log replay export traces, metrics, and logs from the `msbuild` instrumentation scope. All spans have the `Internal` kind.
 The exporter adds optional attributes only when the build supplies the data.
 
 | Span | Data | Attributes |
@@ -129,6 +142,22 @@ Analyzer time is cumulative and can exceed the compiler's wall-clock duration.
 The exporter reads restore data from NuGet's English log messages. A localized NuGet does not produce restore attributes or events.
 NuGet records HTTP responses only for requests that it does not serve from its HTTP cache. Concurrent requests can make the total HTTP time longer than the restore.
 The exporter does not send arbitrary global properties. Review diagnostic messages, file paths, and skip conditions before exporting traces to a shared collector.
+
+| Metric | Type and unit | Data | Attributes |
+|---|---|---|---|
+| `msbuild.build.duration` | Histogram, `s` | Build duration | `msbuild.build.result` |
+| `msbuild.evaluation.duration` | Histogram, `s` | Project evaluation duration | `msbuild.project.file.path` |
+| `msbuild.project.duration` | Histogram, `s` | Project build request duration | `msbuild.project.file.path`, `msbuild.project.result` |
+| `msbuild.target.duration` | Histogram, `s` | Target duration, including skipped targets | `msbuild.target.name`, `msbuild.target.result` |
+| `msbuild.task.duration` | Histogram, `s` | Task duration | `msbuild.task.name`, `msbuild.task.result` |
+| `msbuild.diagnostics` | Counter, `{diagnostic}` | Number of errors and warnings | `msbuild.diagnostic.severity` (`error` or `warning`), `msbuild.diagnostic.code` |
+
+Result attributes have the same values as the span attributes. Metric points have the export time, not the build time.
+For replay, each export reports one cumulative collection for the binary log.
+
+| Log record | Severity | Data | Attributes |
+|---|---|---|---|
+| `msbuild.error`, `msbuild.warning` (event name) | `Error`, `Warning` | One MSBuild diagnostic. The body is the diagnostic message. The timestamp is the time that MSBuild reported the diagnostic. | `msbuild.diagnostic.code`, `msbuild.diagnostic.message`, `msbuild.project.file.path`, `code.file.path`, `code.line.number`, `code.column.number` |
 
 | Resource data | Attributes |
 |---|---|
