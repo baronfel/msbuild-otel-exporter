@@ -263,6 +263,15 @@ try {
         throw "The tool did not report the missing binary log as an input error.`n$output"
     }
 
+    $truncatedBinlog = Join-Path $extractPath 'truncated.binlog'
+    $bytes = [System.IO.File]::ReadAllBytes($binlog)
+    [System.IO.File]::WriteAllBytes($truncatedBinlog, $bytes[0..([int]($bytes.Length / 2) - 1)])
+    $output = (& $executable $truncatedBinlog --console 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 1 -or $output -notlike '*Could not read MSBuild binary log*' -or
+        $output -match '(?m)^Activity\.TraceId:') {
+        throw "The replay reader did not reject the truncated binary log before exporting.`n$output"
+    }
+
     $assemblyPath = Join-Path (Split-Path $executable) 'logger/msbuild.otel.dll'
     $expectedDeclaration = "-logger:msbuild.otel.LiveLogger,$assemblyPath"
     $declaration = & $executable logger
@@ -369,6 +378,11 @@ try {
         }
     }
     Assert-DiagnosticOwner $failureOutput 'error' 'Error' 'MSB9999'
+    $replayedFailureOutput = (& $executable $failedBinlog --console 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed fixture replay failed with exit code $LASTEXITCODE.`n$replayedFailureOutput"
+    }
+    Assert-DiagnosticOwner $replayedFailureOutput 'error' 'Error' 'MSB9999'
 
     $nestedBinlog = Join-Path $extractPath '15.binlog'
     $nestedOutput = (& dotnet msbuild $fixture -t:NestedSmoke -m:2 -nr:false $consoleDeclaration "-bl:$nestedBinlog" 2>&1 | Out-String)

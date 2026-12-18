@@ -6,10 +6,10 @@ open System.CommandLine
 open System.IO
 
 let root =
-    RootCommand("Exports OpenTelemetry spans from MSBuild builds and binary logs.")
+    RootCommand("Exports OpenTelemetry spans from MSBuild binary logs.")
 
 let fileArgument = Argument<FileInfo>("logFile")
-fileArgument.Description <- "The MSBuild structured log file to parse"
+fileArgument.Description <- "The MSBuild binary log to parse"
 fileArgument.Arity <- ArgumentArity.ExactlyOne
 root.Arguments.Add fileArgument
 
@@ -73,10 +73,16 @@ root.SetAction (fun parseResult ->
             use provider =
                 Export.createProvider buildContext serviceName version useConsole useOtlp configureOtlp
 
-            Ingest.read filePath.FullName
-            |> Export.upload buildContext provider
+            match FilteredReplay.read filePath.FullName with
+            | Ok build ->
+                Export.upload buildContext provider build
+                0
+            | Error message ->
+                Console.Error.WriteLine(
+                    $"Could not read MSBuild binary log '{filePath.FullName}': {message}"
+                )
 
-            0)
+                1)
 
 let logger =
     Command("logger", "Print the MSBuild logger argument for the bundled OpenTelemetry logger.")

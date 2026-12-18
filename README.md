@@ -33,6 +33,10 @@ Use `msbsl-otel --help` for all options:
 * `--oltp-endpoint <endpoint>`, to emit spans to an OTLP-compatible instance
 * `--oltp-header <oltp=header>`, to emit additional headers to an OTLP-compatible instance (for example authentication headers)
 
+The exporter uses StructuredLogger's filtered binary log reader. It requires MSBuild
+binary log format version 18 or later and rejects truncated logs or unreadable records.
+The reader still stores shared strings, which can account for most of the memory used by large logs.
+
 ### Export during a build
 
 Run `msbsl-otel logger` to print the complete MSBuild `-logger:` argument.

@@ -7,8 +7,6 @@ open System.Collections.Generic
 module Ingest =
     open System.Diagnostics
 
-    let read filePath = Serialization.Read filePath
-
     type NodeType =
         | Target
         | Import
@@ -210,7 +208,7 @@ module Ingest =
         activity
 
     // Only well-known global properties are exported because arbitrary /p: values can contain secrets.
-    let private projectGlobalProperties =
+    let internal projectGlobalProperties =
         [ "Configuration", "msbuild.project.configuration"
           "Platform", "msbuild.project.platform"
           "TargetFramework", "msbuild.project.target_framework"
