@@ -131,12 +131,19 @@ module internal BuildTelemetry =
 
     let compilerTimings (task: Task) (activity: Activity) =
         if task.Name = "Csc" then
-            for child in task.Children do
-                match child with
-                | :? Folder as report when report.Name = Strings.AnalyzerReport ->
-                    addCompilerReport task activity "AnalyzerTotalExecutionTime" "analyzer" report
-                | :? Folder as report when report.Name = Strings.GeneratorReport ->
-                    addCompilerReport task activity "GeneratorTotalExecutionTime" "generator" report
-                | _ -> ()
+            let analyzer = task.FindChild<Folder>(Strings.AnalyzerReport)
+            let generator = task.FindChild<Folder>(Strings.GeneratorReport)
+
+            let struct (analyzer, generator) =
+                if isNull analyzer && isNull generator then
+                    CscTaskAnalyzer.Analyze task
+                else
+                    struct (analyzer, generator)
+
+            if not (isNull analyzer) then
+                addCompilerReport task activity "AnalyzerTotalExecutionTime" "analyzer" analyzer
+
+            if not (isNull generator) then
+                addCompilerReport task activity "GeneratorTotalExecutionTime" "generator" generator
 
         activity

@@ -64,6 +64,14 @@ function Assert-CompilerTelemetry($Output) {
     }
 }
 
+function Assert-DiagnosticOwner($Output, $Kind, $TaskName, $Code) {
+    $owners = @(($Output -split '(?m)(?=^Activity\.TraceId:)') |
+        Where-Object { $_ -match "msbuild\.$Kind \[" -and $_ -match "msbuild\.diagnostic\.code:\s+$Code\b" })
+    if ($owners.Count -ne 1 -or $owners[0] -notmatch "msbuild\.task\.name:\s+$TaskName\b") {
+        throw "Expected one '$Kind' event for $Code on the '$TaskName' task span.`n$Output"
+    }
+}
+
 $os = if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
         [System.Runtime.InteropServices.OSPlatform]::Windows)) {
     'win'
@@ -360,6 +368,7 @@ try {
             throw "The failed build output was missing expected error telemetry matching '$expected'.`n$failureOutput"
         }
     }
+    Assert-DiagnosticOwner $failureOutput 'error' 'Error' 'MSB9999'
 
     $nestedBinlog = Join-Path $extractPath '15.binlog'
     $nestedOutput = (& dotnet msbuild $fixture -t:NestedSmoke -m:2 -nr:false $consoleDeclaration "-bl:$nestedBinlog" 2>&1 | Out-String)
@@ -383,11 +392,13 @@ try {
         }
     }
 
+    Assert-DiagnosticOwner $nestedOutput 'warning' 'Warning' 'MSB9998'
     $replayedNestedOutput = (& $executable $nestedBinlog --console 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) {
         throw "Nested fixture replay failed with exit code $LASTEXITCODE.`n$replayedNestedOutput"
     }
     Assert-NestedTelemetry $replayedNestedOutput
+    Assert-DiagnosticOwner $replayedNestedOutput 'warning' 'Warning' 'MSB9998'
 
     $compilerFixture = Join-Path $extractPath 'CompilerSmoke.csproj'
     Copy-Item (Join-Path $PSScriptRoot 'CompilerSmoke.csproj'), (Join-Path $PSScriptRoot 'CompilerSmoke.cs') -Destination $extractPath

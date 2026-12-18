@@ -28,7 +28,7 @@ module Export =
         builder.Build()
 
     let upload (context: BuildContext) (provider: TracerProvider) build =
-        build |> Ingest.analyze |> Ingest.upload context
+        Ingest.upload context build
 
         if not (provider.ForceFlush()) then
             Console.Error.WriteLine("Could not flush all OpenTelemetry spans.")

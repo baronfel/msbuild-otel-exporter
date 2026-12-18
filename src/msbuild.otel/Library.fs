@@ -9,10 +9,6 @@ module Ingest =
 
     let read filePath = Serialization.Read filePath
 
-    let analyze (b: Build) =
-        BuildAnalyzer.AnalyzeBuild b
-        b
-
     type NodeType =
         | Target
         | Import
@@ -90,32 +86,6 @@ module Ingest =
         && String.IsNullOrEmpty diagnostic.File
         && diagnostic.Text = "Build failed."
 
-    let private errorsIn (node: TreeNode) =
-        let rec visit (current: TreeNode) =
-            seq {
-                for child in current.Children do
-                    match child with
-                    | :? Error as error when not (isSyntheticBuildFailure error) -> yield error
-                    | :? TreeNode as child -> yield! visit child
-                    | _ -> ()
-            }
-
-        visit node
-
-    let private firstError node = errorsIn node |> Seq.tryHead
-
-    let private warningsIn (node: TreeNode) =
-        let rec visit (current: TreeNode) =
-            seq {
-                for child in current.Children do
-                    match child with
-                    | :? Warning as warning -> yield warning
-                    | :? TreeNode as child -> yield! visit child
-                    | _ -> ()
-            }
-
-        visit node
-
     let private isSpanNode (node: BaseNode) =
         match node with
         | :? Project
@@ -124,23 +94,88 @@ module Ingest =
         | :? ProjectEvaluation -> true
         | _ -> false
 
-    // Each diagnostic belongs to the closest exported span, so the walk stops at nodes that get their own spans.
-    let private ownedDiagnostics (node: TreeNode) =
-        let rec visit (current: TreeNode) =
-            seq {
-                for child in current.Children do
-                    match child with
-                    | :? AbstractDiagnostic as diagnostic when isSyntheticBuildFailure diagnostic -> ()
-                    | :? AbstractDiagnostic as diagnostic -> yield diagnostic
-                    | child when isSpanNode child -> ()
-                    | :? TreeNode as child -> yield! visit child
+    type private BuildIndex(b: Build) =
+        let diagnostics =
+            Dictionary<TreeNode, ResizeArray<AbstractDiagnostic>>(HashIdentity.Reference)
+
+        let firstErrors = Dictionary<TreeNode, Error>(HashIdentity.Reference)
+
+        let nestedProjects =
+            Dictionary<TreeNode, ResizeArray<Project>>(HashIdentity.Reference)
+
+        let mutable errorCount = 0
+        let mutable warningCount = 0
+
+        let add (index: Dictionary<TreeNode, ResizeArray<'a>>) owner value =
+            match index.TryGetValue owner with
+            | true, values -> values.Add value
+            | _ -> index.Add(owner, ResizeArray([| value |]))
+
+        // Keep the closest span as the event owner, but propagate failures to enclosing spans.
+        let rec visit (owner: TreeNode) (node: TreeNode) =
+            let mutable first: Error = null
+
+            if node.HasChildren then
+                let children = node.Children
+
+                for i = 0 to children.Count - 1 do
+                    match children[i] with
+                    | :? AbstractDiagnostic as diagnostic when not (isSyntheticBuildFailure diagnostic) ->
+                        add diagnostics owner diagnostic
+
+                        match diagnostic with
+                        | :? Error as error ->
+                            errorCount <- errorCount + 1
+
+                            if isNull first then first <- error
+                        | :? Warning -> warningCount <- warningCount + 1
+                        | _ -> ()
+                    | :? TreeNode as child when child.HasChildren || (child :? Project) ->
+                        let childOwner =
+                            if isSpanNode child then
+                                child
+                            else
+                                owner
+
+                        match child, owner with
+                        | (:? Project as project), (:? Task) -> add nestedProjects owner project
+                        | _ -> ()
+
+                        let error = visit childOwner child
+
+                        if isNull first then first <- error
                     | _ -> ()
-            }
 
-        visit node
+            if
+                obj.ReferenceEquals(owner, node)
+                && not (isNull first)
+            then
+                firstErrors.Add(node, first)
 
-    let private addDiagnosticEvents (node: TreeNode) (activity: Activity) =
-        for diagnostic in ownedDiagnostics node do
+            first
+
+        do visit b b |> ignore
+
+        member _.ErrorCount = errorCount
+        member _.WarningCount = warningCount
+
+        member _.FirstError(node) =
+            match firstErrors.TryGetValue node with
+            | true, error -> Some error
+            | _ -> None
+
+        member _.Diagnostics(node) =
+            match diagnostics.TryGetValue node with
+            | true, events -> events :> seq<_>
+            | _ -> Seq.empty
+
+        member _.NestedProjects(task: Task) =
+            match nestedProjects.TryGetValue task with
+            | true, projects -> projects :> seq<_>
+            | _ -> Seq.empty
+
+    let private addDiagnosticEvents (index: BuildIndex) (node: TreeNode) (activity: Activity) =
+        for diagnostic in index.Diagnostics node do
             let name =
                 match diagnostic with
                 | :? Error -> "msbuild.error"
@@ -216,7 +251,7 @@ module Ingest =
 
         activity
 
-    let private activityForBuild (context: BuildContext) (b: Build) =
+    let private activityForBuild (context: BuildContext) (index: BuildIndex) (b: Build) =
         let globalTags =
             [ Option.map (fun path -> "code.file.path", box path) (Option.ofObj b.LogFilePath)
               Option.map (fun version -> "msbuild.version", box version) (Option.ofObj b.MSBuildVersion) ]
@@ -255,13 +290,16 @@ module Ingest =
             markFailure "build" (Option.ofObj b.FirstError) a
             |> ignore
 
-        a.AddTag("msbuild.error.count", errorsIn b |> Seq.length)
+        a.AddTag("msbuild.error.count", index.ErrorCount)
         |> ignore
 
-        a.AddTag("msbuild.warning.count", warningsIn b |> Seq.length)
+        a.AddTag("msbuild.warning.count", index.WarningCount)
         |> ignore
 
-        a |> addDiagnosticEvents b |> start |> ignore
+        a
+        |> addDiagnosticEvents index b
+        |> start
+        |> ignore
 
         Activity.Current <- a
         a
@@ -315,7 +353,7 @@ module Ingest =
             | :? NoImport as ni -> logNoImport e ni
             | _ -> printfn $"unknown node type {import.TypeName}"
 
-    let private logEvaluation (e: ProjectEvaluation) =
+    let private logEvaluation index (e: ProjectEvaluation) =
         use eActivity =
             MyActivitySource.CreateActivity("MSBuild Project Evaluation", ActivityKind.Internal)
             |> addTimeBounds e
@@ -323,7 +361,7 @@ module Ingest =
             |> tag "msbuild.project.file.path" e.Name
             |> tag "msbuild.evaluation.id" e.Id
             |> BuildTelemetry.nodeId e
-            |> addDiagnosticEvents e
+            |> addDiagnosticEvents index e
             |> start
 
         if e.ImportsFolder.HasChildren then
@@ -336,7 +374,7 @@ module Ingest =
         { StartTime: System.DateTime
           EndTime: System.DateTime }
 
-    let private logEvaluations (e: NamedNode) =
+    let private logEvaluations index (e: NamedNode) =
         let evaluations =
             e.Children
             |> Seq.choose (function
@@ -362,7 +400,9 @@ module Ingest =
                 |> addTimeBounds bounds
                 |> start
 
-            evaluations |> Seq.map logEvaluation |> Map.ofSeq
+            evaluations
+            |> Seq.map (logEvaluation index)
+            |> Map.ofSeq
         else
             Map.empty
 
@@ -431,23 +471,13 @@ module Ingest =
                 | _ -> None)
 
 
-    let private childProjects (node: TreeNode) =
-        let rec visit (current: TreeNode) =
-            seq {
-                for child in current.Children do
-                    match child with
-                    | :? Project as project -> yield project
-                    | child when isSpanNode child -> ()
-                    | :? TreeNode as child -> yield! visit child
-                    | _ -> ()
-            }
-
-        visit node
-
-    let rec logTask evaluations (t: Target) (task: TargetTask) =
+    let rec private logTask (index: BuildIndex) evaluations (t: Target) (task: TargetTask) =
         use tActivity =
             match task with
             | Task task ->
+                if task.Name = "Message" then
+                    MessageTaskAnalyzer.Analyze task
+
                 let activity =
                     MyActivitySource.CreateActivity("MSBuild Task", ActivityKind.Internal)
                     |> addTimeBounds task
@@ -459,7 +489,7 @@ module Ingest =
                     |> BuildTelemetry.nodeId task
                     |> BuildTelemetry.compilerTimings task
 
-                let error = firstError task
+                let error = index.FirstError task
 
                 activity.AddTag(
                     "msbuild.task.result",
@@ -473,7 +503,9 @@ module Ingest =
                 error
                 |> Option.iter (fun error -> markFailure "task" (Some error) activity |> ignore)
 
-                activity |> addDiagnosticEvents task |> start
+                activity
+                |> addDiagnosticEvents index task
+                |> start
             | SkippedTask details ->
                 // the message task doesn't have a start time, so we use the start time of the target to prevent the display from going all wonky
                 let fakeBounds =
@@ -492,11 +524,11 @@ module Ingest =
 
         match task with
         | Task task ->
-            for project in childProjects task do
-                logProject evaluations project
+            for project in index.NestedProjects task do
+                logProject index evaluations project
         | SkippedTask _ -> ()
 
-    and logTarget evaluations (t: Target) =
+    and private logTarget (index: BuildIndex) evaluations (t: Target) =
         use tActivity =
             let activity =
                 MyActivitySource.CreateActivity("MSBuild Target", ActivityKind.Internal)
@@ -514,18 +546,18 @@ module Ingest =
                 activity.AddTag("msbuild.target.result", "failure")
                 |> ignore
 
-                firstError t
+                index.FirstError t
                 |> fun error -> markFailure "target" error activity |> ignore
             else
                 activity.AddTag("msbuild.target.result", "success")
                 |> ignore
 
-            activity |> addDiagnosticEvents t |> start
+            activity |> addDiagnosticEvents index t |> start
         // todo: log inputs as tags?
         for task in t.Tasks do
-            logTask evaluations t task
+            logTask index evaluations t task
 
-    and logProject (evaluations: Map<int, string * ActivityContext>) (p: Project) =
+    and private logProject (index: BuildIndex) (evaluations: Map<int, string * ActivityContext>) (p: Project) =
         let links =
             match Map.tryFind p.EvaluationId evaluations with
             | Some (path, context) when
@@ -566,13 +598,13 @@ module Ingest =
                 p.Targets
                 |> Seq.tryFind (fun target -> not target.Succeeded && not target.Skipped)
 
-            match failedTarget, firstError p with
+            match failedTarget, index.FirstError p with
             | Some target, error ->
                 activity.AddTag("msbuild.project.result", "failure")
                 |> ignore
 
                 (error
-                 |> Option.orElseWith (fun () -> firstError target))
+                 |> Option.orElseWith (fun () -> index.FirstError target))
                 |> fun error -> markFailure "project" error activity |> ignore
             | None, Some error ->
                 activity.AddTag("msbuild.project.result", "failure")
@@ -584,13 +616,13 @@ module Ingest =
                 activity.AddTag("msbuild.project.result", "success")
                 |> ignore
 
-            activity |> addDiagnosticEvents p |> start
+            activity |> addDiagnosticEvents index p |> start
         // todo: log items as tags?
         // todo: log properties as tags?
         for target in p.Targets do
-            logTarget evaluations target
+            logTarget index evaluations target
 
-    let private logExecution evaluations (p: Project seq) =
+    let private logExecution index evaluations (p: Project seq) =
         let projects = p |> Seq.toArray
 
         if projects.Length > 0 then
@@ -607,17 +639,19 @@ module Ingest =
                 |> start
 
             for project in projects do
-                logProject evaluations project
+                logProject index evaluations project
 
         ()
 
 
     let upload (context: BuildContext) (b: Build) =
-        use rootActivity = activityForBuild context b
+        let index = BuildIndex b
+        use rootActivity = activityForBuild context index b
 
-        let evaluations = logEvaluations b.EvaluationFolder
+        let evaluations = logEvaluations index b.EvaluationFolder
 
         logExecution
+            index
             evaluations
             (b.Children
              |> Seq.choose (function
