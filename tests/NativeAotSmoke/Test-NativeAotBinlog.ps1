@@ -171,7 +171,16 @@ if ($RuntimeIdentifier -ne $hostRuntimeIdentifier) {
 
 $package = (Resolve-Path $PackagePath).Path
 $binlog = (Resolve-Path $BinlogPath).Path
-$extractPath = Join-Path ([System.IO.Path]::GetTempPath()) "msbuild otel aot $([guid]::NewGuid())"
+$tempPath = [System.IO.Path]::GetTempPath()
+if ($IsMacOS) {
+    # The native app resolves /var to /private/var when locating its bundled logger.
+    $physicalTempPath = & /usr/bin/realpath $tempPath
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($physicalTempPath)) {
+        throw "Could not resolve the macOS temporary directory '$tempPath'."
+    }
+    $tempPath = $physicalTempPath
+}
+$extractPath = Join-Path $tempPath "msbuild otel aot $([guid]::NewGuid())"
 $testPassed = $false
 
 try {
