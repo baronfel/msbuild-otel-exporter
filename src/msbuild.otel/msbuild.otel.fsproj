@@ -1,13 +1,21 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="SpanDuration.fs" />
+    <Compile Include="BuildContext.fs" />
+    <Compile Include="BuildTelemetry.fs" />
+    <Compile Include="BuildSignals.fs" />
     <Compile Include="Library.fs" />
+    <Compile Include="FilteredReplay.fs" />
+    <Compile Include="Export.fs" />
+    <Compile Include="LiveLogger.fs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -15,7 +23,19 @@
     <PackageReference Include="Ionide.KeepAChangelog.Tasks" PrivateAssets="all"/>
     <PackageReference Include="Dotnet.ReproducibleBuilds" PrivateAssets="all" />
     <PackageReference Include="MSBuild.StructuredLogger" />
-    <PackageReference Include="OpenTelemetry.Api" />
+    <PackageReference Include="OpenTelemetry.Exporter.Console" />
+    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
   </ItemGroup>
+
+  <Target Name="GetLiveLoggerFiles" DependsOnTargets="Build" Returns="@(_LiveLoggerFile)">
+    <ItemGroup>
+      <_LiveLoggerFile Include="$(TargetPath);$(ProjectDepsFilePath)" />
+      <!-- MSBuild supplies these assemblies to loggers in its own load context. -->
+      <_LiveLoggerFile Include="@(ReferenceCopyLocalPaths)"
+                       Condition="'%(Filename)' != 'Microsoft.Build.Framework' and
+                                  '%(Filename)' != 'Microsoft.Build.Utilities.Core' and
+                                  '%(Filename)' != 'Microsoft.NET.StringTools'" />
+    </ItemGroup>
+  </Target>
 
 </Project>

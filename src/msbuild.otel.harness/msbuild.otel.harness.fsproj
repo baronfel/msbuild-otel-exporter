@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>msbsl-otel</ToolCommandName>
     <RuntimeIdentifiers>linux-x64;linux-arm64;win-x64;win-arm64;osx-x64;osx-arm64</RuntimeIdentifiers>
@@ -13,6 +13,7 @@
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <Description>Translates MSBuild structured log files to OpenTelemetry spans</Description>
     <Title>MSBuild Structured Log Exporter for OpenTelemetry</Title>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackLiveLogger</TargetsForTfmSpecificContentInPackage>
   </PropertyGroup>
 
   <ItemGroup>
@@ -33,9 +34,19 @@
     <PackageReference Include="Dotnet.ReproducibleBuilds" PrivateAssets="all" />
     <PackageReference Include="FSharp.Core" />
     <PackageReference Include="Ionide.KeepAChangelog.Tasks" PrivateAssets="all" />
-    <PackageReference Include="OpenTelemetry.Exporter.Console" />
-    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
     <PackageReference Include="System.CommandLine" />
   </ItemGroup>
+
+  <Target Name="PackLiveLogger" Condition="'$(RuntimeIdentifier)' != ''">
+    <MSBuild Projects="@(ProjectReference)" Targets="GetLiveLoggerFiles"
+             RemoveProperties="RuntimeIdentifier;SelfContained;PublishAot">
+      <Output TaskParameter="TargetOutputs" ItemName="_LiveLoggerPackageFile" />
+    </MSBuild>
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="@(_LiveLoggerPackageFile)">
+        <PackagePath>tools/any/$(RuntimeIdentifier)/logger/%(_LiveLoggerPackageFile.DestinationSubDirectory)</PackagePath>
+      </TfmSpecificPackageFile>
+    </ItemGroup>
+  </Target>
 
 </Project>

@@ -2,4 +2,20 @@
   <Target Name="AotSmoke">
     <Message Text="Native AOT binlog ingestion fixture" Importance="High" />
   </Target>
+
+  <Target Name="FailingTask">
+    <Error Text="Intentional logger failure fixture" Code="MSB9999" />
+  </Target>
+
+  <Target Name="NestedSmoke">
+    <MSBuild Projects="$(MSBuildThisFileFullPath)" Targets="NestedInner" Properties="Configuration=Release;TargetFramework=net11.0" />
+  </Target>
+
+  <Target Name="UpToDate" Inputs="$(MSBuildThisFileFullPath)" Outputs="$(MSBuildThisFileFullPath)">
+    <Error Text="An up-to-date target must not run." />
+  </Target>
+
+  <Target Name="NestedInner" DependsOnTargets="UpToDate">
+    <Warning Text="Intentional logger warning fixture" Code="MSB9998" />
+  </Target>
 </Project>
