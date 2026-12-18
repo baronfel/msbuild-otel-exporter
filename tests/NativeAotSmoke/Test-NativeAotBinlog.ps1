@@ -64,6 +64,45 @@ function Assert-CompilerTelemetry($Output) {
     }
 }
 
+function Assert-RestoreTelemetry($Output, $NoOp) {
+    $restore = ($Output -split '(?m)(?=^Activity\.TraceId:)') |
+        Where-Object { $_ -match 'msbuild\.task\.name:\s+RestoreTask\b' } |
+        Select-Object -First 1
+    $expectedPatterns = @(
+        'msbuild\.restore\.project\.count:\s+1\b',
+        'msbuild\.restore\.concurrency:\s+\d',
+        'msbuild\.restore\.project \[',
+        'code\.file\.path:\s+.*CompilerSmoke\.csproj',
+        'msbuild\.restore\.duration:\s+\d',
+        "msbuild\.restore\.no_op:\s+$NoOp\b"
+    )
+    if ($NoOp -eq 'true') {
+        $expectedPatterns += 'msbuild\.restore\.up_to_date:\s+true\b'
+    }
+    foreach ($expected in $expectedPatterns) {
+        if ($restore -notmatch $expected) {
+            throw "The RestoreTask span is missing restore telemetry matching '$expected'.`n$Output"
+        }
+    }
+}
+
+function Assert-EvaluationProfile($Output) {
+    $evaluation = ($Output -split '(?m)(?=^Activity\.TraceId:)') |
+        Where-Object { $_ -match '(?m)^Activity\.DisplayName:[ \t]+MSBuild Project Evaluation[ \t]*\r?$' } |
+        Select-Object -First 1
+    foreach ($expected in @(
+        'msbuild\.evaluation\.pass\.total\.duration:\s+\d',
+        'msbuild\.evaluation\.pass\.targets\.duration:\s+\d',
+        'msbuild\.evaluation\.location \[',
+        'msbuild\.evaluation\.location\.kind:\s+element\b',
+        'msbuild\.evaluation\.location\.exclusive_duration:\s+\d'
+    )) {
+        if ($evaluation -notmatch $expected) {
+            throw "The evaluation span is missing profiler telemetry matching '$expected'.`n$Output"
+        }
+    }
+}
+
 function Assert-DiagnosticOwner($Output, $Kind, $TaskName, $Code) {
     $owners = @(($Output -split '(?m)(?=^Activity\.TraceId:)') |
         Where-Object { $_ -match "msbuild\.$Kind \[" -and $_ -match "msbuild\.diagnostic\.code:\s+$Code\b" })
@@ -284,6 +323,23 @@ try {
         throw "The tool did not print the expected console logger argument: $consoleDeclaration"
     }
 
+    $thresholdDeclaration = & $executable logger --console --min-span-duration-ms 2.5
+    if ($LASTEXITCODE -ne 0 -or "$thresholdDeclaration" -cne "$expectedDeclaration;console;MinSpanDurationMs=2.5") {
+        throw "The tool did not print the expected logger argument with a duration threshold: $thresholdDeclaration"
+    }
+
+    $output = (& $executable $binlog --console --min-span-duration-ms -1 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $output -notlike '*must be a non-negative number of milliseconds*') {
+        throw "The tool accepted a negative duration threshold.`n$output"
+    }
+
+    $filteredOutput = (& $executable $binlog --console --min-span-duration-ms 1e9 2>&1 | Out-String)
+    $filteredSpanNames = @([regex]::Matches($filteredOutput, '(?m)^Activity\.DisplayName:\s*(.+?)\s*$') |
+        ForEach-Object { $_.Groups[1].Value })
+    if ($LASTEXITCODE -ne 0 -or ($filteredSpanNames -join ',') -cne 'MSBuild') {
+        throw "A duration threshold above the build duration must export only the build span.`n$filteredOutput"
+    }
+
     $fixture = Join-Path $PSScriptRoot 'fixture.proj'
     $liveBinlog = Join-Path $extractPath '13.binlog'
     $environment = @{
@@ -384,6 +440,32 @@ try {
     }
     Assert-DiagnosticOwner $replayedFailureOutput 'error' 'Error' 'MSB9999'
 
+    $thresholdFailureOutput = (& dotnet msbuild $fixture -t:FailingTask -nr:false "$consoleDeclaration;MinSpanDurationMs=1e9" 2>&1 | Out-String)
+    $thresholdSpans = @($thresholdFailureOutput -split '(?m)(?=^Activity\.TraceId:)' |
+        Where-Object { $_ -match '(?m)^Activity\.DisplayName:' })
+    $failedTask = @($thresholdSpans | Where-Object { $_ -match 'msbuild\.task\.name:\s+Error\b' })
+    if ($thresholdSpans.Count -ne 4 -or $failedTask.Count -ne 1 -or $failedTask[0] -notmatch 'StatusCode:\s+Error\b' -or
+        $thresholdFailureOutput -match 'DisplayName:\s+MSBuild (Project )?Evaluation\b') {
+        throw "A duration threshold must keep only the build span and failed project, target, and task spans.`n$thresholdFailureOutput"
+    }
+
+    $profiledBinlog = Join-Path $extractPath '17.binlog'
+    $profileDeclaration = & $executable logger --console --profile-evaluation
+    if ($LASTEXITCODE -ne 0 -or "$profileDeclaration" -cne "$expectedDeclaration;console;ProfileEvaluation") {
+        throw "The tool did not print the expected evaluation profiling logger argument: $profileDeclaration"
+    }
+    $profiledOutput = (& dotnet msbuild $fixture -t:AotSmoke -nr:false $profileDeclaration "-bl:$profiledBinlog" 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "The profiled fixture failed with exit code $LASTEXITCODE.`n$profiledOutput"
+    }
+    Assert-EvaluationProfile $profiledOutput
+
+    $replayedProfiledOutput = (& $executable $profiledBinlog --console 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Profiled fixture replay failed with exit code $LASTEXITCODE.`n$replayedProfiledOutput"
+    }
+    Assert-EvaluationProfile $replayedProfiledOutput
+
     $nestedBinlog = Join-Path $extractPath '15.binlog'
     $nestedOutput = (& dotnet msbuild $fixture -t:NestedSmoke -m:2 -nr:false $consoleDeclaration "-bl:$nestedBinlog" 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) {
@@ -428,8 +510,23 @@ try {
         throw "Compiler fixture replay failed with exit code $LASTEXITCODE.`n$replayedCompilerOutput"
     }
     Assert-CompilerTelemetry $replayedCompilerOutput
+    Assert-RestoreTelemetry $compilerOutput 'false'
+    Assert-RestoreTelemetry $replayedCompilerOutput 'false'
 
-    Write-Host "Live and replay exports include linked project evaluations, incremental target reasons, and compiler timings."
+    $restoreBinlog = Join-Path $extractPath '18.binlog'
+    $restoreOutput = (& dotnet restore $compilerFixture -nr:false --tl:off $consoleDeclaration "-bl:$restoreBinlog" 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "No-op restore failed with exit code $LASTEXITCODE.`n$restoreOutput"
+    }
+    Assert-RestoreTelemetry $restoreOutput 'true'
+
+    $replayedRestoreOutput = (& $executable $restoreBinlog --console 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "No-op restore replay failed with exit code $LASTEXITCODE.`n$replayedRestoreOutput"
+    }
+    Assert-RestoreTelemetry $replayedRestoreOutput 'true'
+
+    Write-Host "Live and replay exports include linked project evaluations, incremental target reasons, compiler timings, and restore results."
     $testPassed = $true
 }
 finally {

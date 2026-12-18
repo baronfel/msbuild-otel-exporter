@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="SpanDuration.fs" />
     <Compile Include="BuildContext.fs" />
     <Compile Include="BuildTelemetry.fs" />
     <Compile Include="Library.fs" />

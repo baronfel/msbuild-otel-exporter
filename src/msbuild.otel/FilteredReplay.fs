@@ -105,11 +105,15 @@ module FilteredReplay =
                 | :? TaskStartedEventArgs as e ->
                     construction.TaskStarted(sender, e)
 
-                    if e.TaskName = "Message" || e.TaskName = "Csc" then
+                    if e.TaskName = "Message"
+                       || e.TaskName = "Csc"
+                       || e.TaskName = "RestoreTask" then
                         messageTasks[taskKey e.BuildEventContext] <- e.TaskName
                 | :? TaskFinishedEventArgs as e ->
                     construction.TaskFinished(sender, e)
-                    messageTasks.Remove(taskKey e.BuildEventContext) |> ignore
+
+                    messageTasks.Remove(taskKey e.BuildEventContext)
+                    |> ignore
                 | :? TargetSkippedEventArgs as e -> construction.MessageRaised(sender, e)
                 | :? ProjectImportedEventArgs as e -> construction.MessageRaised(sender, e)
                 | :? CriticalBuildMessageEventArgs as e -> construction.MessageRaised(sender, e)
@@ -165,7 +169,6 @@ module FilteredReplay =
                     e.GlobalProperties <- null
                     e.Properties <- null
                     e.Items <- null
-                    e.ProfilerResult <- Nullable()
                     construction.StatusEventRaised(sender, e)
                 | _ -> ())
         )

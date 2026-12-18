@@ -28,6 +28,10 @@ module Ingest =
 
     let start (a: Activity) = a.Start()
 
+    // Failed spans stay visible even when they are shorter than the threshold.
+    let inline private shouldExport (minimum: TimeSpan) x failed =
+        failed || endTime x - startTime x >= minimum
+
     let inline tag name (value: obj) (a: Activity) = a.AddTag(name, value)
 
     let rawFilePath p = tag "code.file.path" p
@@ -302,77 +306,92 @@ module Ingest =
         Activity.Current <- a
         a
 
-    let rec private logImport e (i: Import) =
+    let rec private logImport minimum e (i: Import) =
         use iActivity =
-            MyActivitySource.CreateActivity("MSBuild Import", ActivityKind.Internal)
-            |> rawFilePath i.ImportedProjectFilePath
-            |> lineNumber i
-            |> columnNumber i
-            |> tag "msbuild.import.path" i.ImportedProjectFilePath
-            |> addTimeBounds e
-            |> setType Import
-            |> start
+            if shouldExport minimum e false then
+                MyActivitySource.CreateActivity("MSBuild Import", ActivityKind.Internal)
+                |> rawFilePath i.ImportedProjectFilePath
+                |> lineNumber i
+                |> columnNumber i
+                |> tag "msbuild.import.path" i.ImportedProjectFilePath
+                |> addTimeBounds e
+                |> setType Import
+                |> start
+            else
+                null
 
         if i.HasChildren then
-            logChildImports e i.Children
+            logChildImports minimum e i.Children
 
         ()
 
-    and private logNoImport e (i: NoImport) =
+    and private logNoImport minimum e (i: NoImport) =
         use iActivity =
-            MyActivitySource.CreateActivity("MSBuild Import", ActivityKind.Internal)
-            |> sourceFilePath i
-            |> lineNumber i
-            |> columnNumber i
-            |> tag "msbuild.import.skipped" true
-            |> addTimeBounds e
-            |> setType NoImport
-            |> start
+            if shouldExport minimum e false then
+                let activity =
+                    MyActivitySource.CreateActivity("MSBuild Import", ActivityKind.Internal)
+                    |> sourceFilePath i
+                    |> lineNumber i
+                    |> columnNumber i
+                    |> tag "msbuild.import.skipped" true
+                    |> addTimeBounds e
+                    |> setType NoImport
+                    |> start
 
-        let condition, evaluated = parseCondition i.Reason
+                let condition, evaluated = parseCondition i.Reason
 
-        iActivity.AddTag("noimport.condition", condition)
-        |> ignore
+                activity.AddTag("noimport.condition", condition)
+                |> ignore
 
-        evaluated
-        |> Option.iter (fun e ->
-            iActivity.AddTag("noimport.condition.evaluation", e)
-            |> ignore)
+                evaluated
+                |> Option.iter (fun e ->
+                    activity.AddTag("noimport.condition.evaluation", e)
+                    |> ignore)
+
+                activity
+            else
+                null
 
         if i.HasChildren then
-            logChildImports e i.Children
+            logChildImports minimum e i.Children
 
         ()
 
-    and private logChildImports e (nodes: IList<BaseNode>) =
+    and private logChildImports minimum e (nodes: IList<BaseNode>) =
         for import in nodes do
             match import with
-            | :? Import as i -> logImport e i
-            | :? NoImport as ni -> logNoImport e ni
+            | :? Import as i -> logImport minimum e i
+            | :? NoImport as ni -> logNoImport minimum e ni
             | _ -> printfn $"unknown node type {import.TypeName}"
 
-    let private logEvaluation index (e: ProjectEvaluation) =
+    let private logEvaluation minimum (index: BuildIndex) (e: ProjectEvaluation) =
         use eActivity =
-            MyActivitySource.CreateActivity("MSBuild Project Evaluation", ActivityKind.Internal)
-            |> addTimeBounds e
-            |> sourceFilePath e
-            |> tag "msbuild.project.file.path" e.Name
-            |> tag "msbuild.evaluation.id" e.Id
-            |> BuildTelemetry.nodeId e
-            |> addDiagnosticEvents index e
-            |> start
+            if shouldExport minimum e (index.FirstError e).IsSome then
+                MyActivitySource.CreateActivity("MSBuild Project Evaluation", ActivityKind.Internal)
+                |> addTimeBounds e
+                |> sourceFilePath e
+                |> tag "msbuild.project.file.path" e.Name
+                |> tag "msbuild.evaluation.id" e.Id
+                |> BuildTelemetry.nodeId e
+                |> BuildTelemetry.evaluationProfile e
+                |> addDiagnosticEvents index e
+                |> start
+            else
+                null
 
         if e.ImportsFolder.HasChildren then
-            logChildImports e e.ImportsFolder.Children
+            logChildImports minimum e e.ImportsFolder.Children
 
-        e.Id, (e.ProjectFile, eActivity.Context)
+        eActivity
+        |> Option.ofObj
+        |> Option.map (fun activity -> e.Id, (e.ProjectFile, activity.Context))
 
     [<Struct>]
     type TimeBounds =
         { StartTime: System.DateTime
           EndTime: System.DateTime }
 
-    let private logEvaluations index (e: NamedNode) =
+    let private logEvaluations minimum index (e: NamedNode) =
         let evaluations =
             e.Children
             |> Seq.choose (function
@@ -394,12 +413,15 @@ module Ingest =
                   EndTime = lastEval.EndTime }
 
             use evalActivity =
-                MyActivitySource.CreateActivity("MSBuild Evaluation", ActivityKind.Internal)
-                |> addTimeBounds bounds
-                |> start
+                if shouldExport minimum bounds false then
+                    MyActivitySource.CreateActivity("MSBuild Evaluation", ActivityKind.Internal)
+                    |> addTimeBounds bounds
+                    |> start
+                else
+                    null
 
             evaluations
-            |> Seq.map (logEvaluation index)
+            |> Seq.choose (logEvaluation minimum index)
             |> Map.ofSeq
         else
             Map.empty
@@ -469,158 +491,173 @@ module Ingest =
                 | _ -> None)
 
 
-    let rec private logTask (index: BuildIndex) evaluations (t: Target) (task: TargetTask) =
+    let rec private logTask minimum (index: BuildIndex) evaluations (t: Target) (task: TargetTask) =
         use tActivity =
             match task with
             | Task task ->
                 if task.Name = "Message" then
                     MessageTaskAnalyzer.Analyze task
 
-                let activity =
-                    MyActivitySource.CreateActivity("MSBuild Task", ActivityKind.Internal)
-                    |> addTimeBounds task
-                    |> sourceFilePath task
-                    |> lineNumber task
-                    |> setType NodeType.Task
-                    |> tag "msbuild.task.name" task.Name
-                    |> tag "msbuild.task.assembly" task.FromAssembly
-                    |> BuildTelemetry.nodeId task
-                    |> BuildTelemetry.compilerTimings task
-
                 let error = index.FirstError task
 
-                activity.AddTag(
-                    "msbuild.task.result",
-                    if error.IsSome then
-                        "failure"
-                    else
-                        "success"
-                )
-                |> ignore
+                if shouldExport minimum task error.IsSome then
+                    let activity =
+                        MyActivitySource.CreateActivity("MSBuild Task", ActivityKind.Internal)
+                        |> addTimeBounds task
+                        |> sourceFilePath task
+                        |> lineNumber task
+                        |> setType NodeType.Task
+                        |> tag "msbuild.task.name" task.Name
+                        |> tag "msbuild.task.assembly" task.FromAssembly
+                        |> BuildTelemetry.nodeId task
+                        |> BuildTelemetry.compilerTimings task
+                        |> BuildTelemetry.restoreTelemetry task
 
-                error
-                |> Option.iter (fun error -> markFailure "task" (Some error) activity |> ignore)
+                    activity.AddTag(
+                        "msbuild.task.result",
+                        if error.IsSome then
+                            "failure"
+                        else
+                            "success"
+                    )
+                    |> ignore
 
-                activity
-                |> addDiagnosticEvents index task
-                |> start
+                    error
+                    |> Option.iter (fun error -> markFailure "task" (Some error) activity |> ignore)
+
+                    activity
+                    |> addDiagnosticEvents index task
+                    |> start
+                else
+                    null
             | SkippedTask details ->
                 // the message task doesn't have a start time, so we use the start time of the target to prevent the display from going all wonky
                 let fakeBounds =
                     { StartTime = t.StartTime + TimeSpan.FromTicks 1
                       EndTime = t.StartTime + TimeSpan.FromTicks 2 }
 
-                MyActivitySource.CreateActivity("MSBuild Task", ActivityKind.Internal)
-                |> setType NodeType.Task
-                |> tag "msbuild.task.name" details.Name
-                |> tag "msbuild.task.result" "skip"
-                |> tag "msbuild.task.skip.reason" "condition_false"
-                |> tag "skiptask.condition" details.Condition
-                |> tag "skiptask.condition.evaluation" details.Evaluation
-                |> addTimeBounds fakeBounds
-                |> start
+                if shouldExport minimum fakeBounds false then
+                    MyActivitySource.CreateActivity("MSBuild Task", ActivityKind.Internal)
+                    |> setType NodeType.Task
+                    |> tag "msbuild.task.name" details.Name
+                    |> tag "msbuild.task.result" "skip"
+                    |> tag "msbuild.task.skip.reason" "condition_false"
+                    |> tag "skiptask.condition" details.Condition
+                    |> tag "skiptask.condition.evaluation" details.Evaluation
+                    |> addTimeBounds fakeBounds
+                    |> start
+                else
+                    null
 
         match task with
         | Task task ->
             for project in index.NestedProjects task do
-                logProject index evaluations project
+                logProject minimum index evaluations project
         | SkippedTask _ -> ()
 
-    and private logTarget (index: BuildIndex) evaluations (t: Target) =
+    and private logTarget minimum (index: BuildIndex) evaluations (t: Target) =
         use tActivity =
-            let activity =
-                MyActivitySource.CreateActivity("MSBuild Target", ActivityKind.Internal)
-                |> addTimeBounds t
-                |> sourceFilePath t
-                |> tag "msbuild.target.name" t.Name
-                |> setType Target
-                |> BuildTelemetry.nodeId t
-                |> BuildTelemetry.targetScheduling t
+            if shouldExport minimum t (not t.Skipped && not t.Succeeded) then
+                let activity =
+                    MyActivitySource.CreateActivity("MSBuild Target", ActivityKind.Internal)
+                    |> addTimeBounds t
+                    |> sourceFilePath t
+                    |> tag "msbuild.target.name" t.Name
+                    |> setType Target
+                    |> BuildTelemetry.nodeId t
+                    |> BuildTelemetry.targetScheduling t
 
-            if t.Skipped then
-                activity.AddTag("msbuild.target.result", "skip")
-                |> ignore
-            elif not t.Succeeded then
-                activity.AddTag("msbuild.target.result", "failure")
-                |> ignore
+                if t.Skipped then
+                    activity.AddTag("msbuild.target.result", "skip")
+                    |> ignore
+                elif not t.Succeeded then
+                    activity.AddTag("msbuild.target.result", "failure")
+                    |> ignore
 
-                index.FirstError t
-                |> fun error -> markFailure "target" error activity |> ignore
+                    index.FirstError t
+                    |> fun error -> markFailure "target" error activity |> ignore
+                else
+                    activity.AddTag("msbuild.target.result", "success")
+                    |> ignore
+
+                activity |> addDiagnosticEvents index t |> start
             else
-                activity.AddTag("msbuild.target.result", "success")
-                |> ignore
-
-            activity |> addDiagnosticEvents index t |> start
+                null
         // todo: log inputs as tags?
         for task in t.Tasks do
-            logTask index evaluations t task
+            logTask minimum index evaluations t task
 
-    and private logProject (index: BuildIndex) (evaluations: Map<int, string * ActivityContext>) (p: Project) =
-        let links =
-            match Map.tryFind p.EvaluationId evaluations with
-            | Some (path, context) when
-                // StructuredLogger can fall back to the caller's evaluation ID.
-                String.Equals(
-                    path,
-                    p.ProjectFile,
-                    if OperatingSystem.IsWindows() then
-                        StringComparison.OrdinalIgnoreCase
-                    else
-                        StringComparison.Ordinal
-                )
-                && not (String.IsNullOrEmpty path)
-                ->
-                [ ActivityLink context ]
-            | _ -> []
+    and private logProject minimum (index: BuildIndex) (evaluations: Map<int, string * ActivityContext>) (p: Project) =
+        let failedTarget =
+            p.Targets
+            |> Seq.tryFind (fun target -> not target.Succeeded && not target.Skipped)
+
+        let projectError = index.FirstError p
 
         use projectActivity =
-            let activity =
-                MyActivitySource.CreateActivity(
-                    "MSBuild Project",
-                    ActivityKind.Internal,
-                    Activity.Current.Context,
-                    links = links
-                )
-                |> addTimeBounds p
-                |> sourceFilePath p
-                |> tag "msbuild.project.file.path" p.SourceFilePath
-                |> tag "msbuild.project.targets" p.TargetsText
-                |> BuildTelemetry.nodeId p
-                |> addGlobalProperties p
+            if shouldExport minimum p (failedTarget.IsSome || projectError.IsSome) then
+                let links =
+                    match Map.tryFind p.EvaluationId evaluations with
+                    | Some (path, context) when
+                        // StructuredLogger can fall back to the caller's evaluation ID.
+                        String.Equals(
+                            path,
+                            p.ProjectFile,
+                            if OperatingSystem.IsWindows() then
+                                StringComparison.OrdinalIgnoreCase
+                            else
+                                StringComparison.Ordinal
+                        )
+                        && not (String.IsNullOrEmpty path)
+                        ->
+                        [ ActivityLink context ]
+                    | _ -> []
 
-            if p.EvaluationId >= 0 then
-                activity.SetTag("msbuild.evaluation.id", p.EvaluationId)
-                |> ignore
+                let activity =
+                    MyActivitySource.CreateActivity(
+                        "MSBuild Project",
+                        ActivityKind.Internal,
+                        Activity.Current.Context,
+                        links = links
+                    )
+                    |> addTimeBounds p
+                    |> sourceFilePath p
+                    |> tag "msbuild.project.file.path" p.SourceFilePath
+                    |> tag "msbuild.project.targets" p.TargetsText
+                    |> BuildTelemetry.nodeId p
+                    |> addGlobalProperties p
 
-            let failedTarget =
-                p.Targets
-                |> Seq.tryFind (fun target -> not target.Succeeded && not target.Skipped)
+                if p.EvaluationId >= 0 then
+                    activity.SetTag("msbuild.evaluation.id", p.EvaluationId)
+                    |> ignore
 
-            match failedTarget, index.FirstError p with
-            | Some target, error ->
-                activity.AddTag("msbuild.project.result", "failure")
-                |> ignore
+                match failedTarget, projectError with
+                | Some target, error ->
+                    activity.AddTag("msbuild.project.result", "failure")
+                    |> ignore
 
-                (error
-                 |> Option.orElseWith (fun () -> index.FirstError target))
-                |> fun error -> markFailure "project" error activity |> ignore
-            | None, Some error ->
-                activity.AddTag("msbuild.project.result", "failure")
-                |> ignore
+                    (error
+                     |> Option.orElseWith (fun () -> index.FirstError target))
+                    |> fun error -> markFailure "project" error activity |> ignore
+                | None, Some error ->
+                    activity.AddTag("msbuild.project.result", "failure")
+                    |> ignore
 
-                markFailure "project" (Some error) activity
-                |> ignore
-            | None, None ->
-                activity.AddTag("msbuild.project.result", "success")
-                |> ignore
+                    markFailure "project" (Some error) activity
+                    |> ignore
+                | None, None ->
+                    activity.AddTag("msbuild.project.result", "success")
+                    |> ignore
 
-            activity |> addDiagnosticEvents index p |> start
+                activity |> addDiagnosticEvents index p |> start
+            else
+                null
         // todo: log items as tags?
         // todo: log properties as tags?
         for target in p.Targets do
-            logTarget index evaluations target
+            logTarget minimum index evaluations target
 
-    let private logExecution index evaluations (p: Project seq) =
+    let private logExecution minimum index evaluations (p: Project seq) =
         let projects = p |> Seq.toArray
 
         if projects.Length > 0 then
@@ -632,28 +669,31 @@ module Ingest =
                   EndTime = lastExec.EndTime }
 
             use execActivity =
-                MyActivitySource.CreateActivity("MSBuild Execution", ActivityKind.Internal)
-                |> addTimeBounds bounds
-                |> start
+                if shouldExport minimum bounds false then
+                    MyActivitySource.CreateActivity("MSBuild Execution", ActivityKind.Internal)
+                    |> addTimeBounds bounds
+                    |> start
+                else
+                    null
 
             for project in projects do
-                logProject index evaluations project
+                logProject minimum index evaluations project
 
         ()
 
-
-    let upload (context: BuildContext) (b: Build) =
+    /// Exports the build. Spans shorter than minimumDuration are omitted unless they failed.
+    /// Their descendants become children of the nearest exported ancestor.
+    let upload (context: BuildContext) (minimumDuration: TimeSpan) (b: Build) =
         let index = BuildIndex b
         use rootActivity = activityForBuild context index b
 
-        let evaluations = logEvaluations index b.EvaluationFolder
+        let evaluations = logEvaluations minimumDuration index b.EvaluationFolder
 
         logExecution
+            minimumDuration
             index
             evaluations
             (b.Children
              |> Seq.choose (function
                  | :? Project as p -> Some p
                  | _ -> None))
-        // traverse the build, reporting things
-        ()

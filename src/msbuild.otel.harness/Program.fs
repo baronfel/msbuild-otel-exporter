@@ -5,8 +5,7 @@ open System
 open System.CommandLine
 open System.IO
 
-let root =
-    RootCommand("Exports OpenTelemetry spans from MSBuild binary logs.")
+let root = RootCommand("Exports OpenTelemetry spans from MSBuild binary logs.")
 
 let fileArgument = Argument<FileInfo>("logFile")
 fileArgument.Description <- "The MSBuild binary log to parse"
@@ -36,6 +35,27 @@ oltpHeaderOption.Description <-
 oltpHeaderOption.Arity <- ArgumentArity.ZeroOrMore
 oltpHeaderOption.AllowMultipleArgumentsPerToken <- false
 root.Options.Add oltpHeaderOption
+
+let createMinimumDurationOption () =
+    let option = Option<string>("--min-span-duration-ms", [||])
+
+    option.Description <-
+        "Omit spans shorter than this many milliseconds. Failed spans and the build span are always exported."
+
+    option.Validators.Add (fun result ->
+        if (SpanDuration.tryParseMilliseconds (result.GetValueOrDefault<string>()))
+            .IsNone then
+            result.AddError "--min-span-duration-ms must be a non-negative number of milliseconds.")
+
+    option
+
+let minimumDuration (parseResult: ParseResult) (option: Option<string>) =
+    parseResult.GetValue option
+    |> Option.ofObj
+    |> Option.bind SpanDuration.tryParseMilliseconds
+
+let minimumDurationOption = createMinimumDurationOption ()
+root.Options.Add minimumDurationOption
 
 
 let version =
@@ -75,12 +95,13 @@ root.SetAction (fun parseResult ->
 
             match FilteredReplay.read filePath.FullName with
             | Ok build ->
-                Export.upload buildContext provider build
+                minimumDuration parseResult minimumDurationOption
+                |> Option.defaultValue TimeSpan.Zero
+                |> fun minimum -> Export.upload buildContext provider minimum build
+
                 0
             | Error message ->
-                Console.Error.WriteLine(
-                    $"Could not read MSBuild binary log '{filePath.FullName}': {message}"
-                )
+                Console.Error.WriteLine($"Could not read MSBuild binary log '{filePath.FullName}': {message}")
 
                 1)
 
@@ -90,6 +111,13 @@ let logger =
 let loggerConsoleOption = Option<bool>("--console", [||])
 loggerConsoleOption.Description <- "Export spans to the console instead of OTLP."
 logger.Options.Add loggerConsoleOption
+let loggerMinimumDurationOption = createMinimumDurationOption ()
+logger.Options.Add loggerMinimumDurationOption
+let loggerProfileEvaluationOption = Option<bool>("--profile-evaluation", [||])
+
+loggerProfileEvaluationOption.Description <- "Ask MSBuild to profile project evaluation. This slows evaluation."
+
+logger.Options.Add loggerProfileEvaluationOption
 root.Subcommands.Add logger
 
 logger.SetAction (fun parseResult ->
@@ -110,10 +138,15 @@ logger.SetAction (fun parseResult ->
         1
     else
         let parameters =
-            if parseResult.GetValue loggerConsoleOption then
-                ";console"
-            else
-                ""
+            [ if parseResult.GetValue loggerConsoleOption then
+                  "console"
+              match minimumDuration parseResult loggerMinimumDurationOption with
+              | Some minimum -> $"{SpanDuration.LoggerParameterName}={SpanDuration.formatMilliseconds minimum}"
+              | None -> ()
+              if parseResult.GetValue loggerProfileEvaluationOption then
+                  "ProfileEvaluation" ]
+            |> List.map (fun parameter -> ";" + parameter)
+            |> String.concat ""
 
         printfn $"-logger:msbuild.otel.LiveLogger,{assemblyPath}{parameters}"
         0)

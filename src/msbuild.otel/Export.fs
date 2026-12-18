@@ -27,8 +27,8 @@ module Export =
 
         builder.Build()
 
-    let upload (context: BuildContext) (provider: TracerProvider) build =
-        Ingest.upload context build
+    let upload (context: BuildContext) (provider: TracerProvider) minimumDuration build =
+        Ingest.upload context minimumDuration build
 
         if not (provider.ForceFlush()) then
             Console.Error.WriteLine("Could not flush all OpenTelemetry spans.")
