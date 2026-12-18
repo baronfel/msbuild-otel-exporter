@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <Compile Include="BuildContext.fs" />
+    <Compile Include="BuildTelemetry.fs" />
     <Compile Include="Library.fs" />
     <Compile Include="Export.fs" />
     <Compile Include="LiveLogger.fs" />

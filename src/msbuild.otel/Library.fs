@@ -321,11 +321,15 @@ module Ingest =
             |> addTimeBounds e
             |> sourceFilePath e
             |> tag "msbuild.project.file.path" e.Name
+            |> tag "msbuild.evaluation.id" e.Id
+            |> BuildTelemetry.nodeId e
             |> addDiagnosticEvents e
             |> start
 
         if e.ImportsFolder.HasChildren then
             logChildImports e e.ImportsFolder.Children
+
+        e.Id, (e.ProjectFile, eActivity.Context)
 
     [<Struct>]
     type TimeBounds =
@@ -358,10 +362,9 @@ module Ingest =
                 |> addTimeBounds bounds
                 |> start
 
-            for evaluation in evaluations do
-                logEvaluation evaluation
-
-        ()
+            evaluations |> Seq.map logEvaluation |> Map.ofSeq
+        else
+            Map.empty
 
     type Project with
         member x.Targets =
@@ -441,7 +444,7 @@ module Ingest =
 
         visit node
 
-    let rec logTask (t: Target) (task: TargetTask) =
+    let rec logTask evaluations (t: Target) (task: TargetTask) =
         use tActivity =
             match task with
             | Task task ->
@@ -453,6 +456,8 @@ module Ingest =
                     |> setType NodeType.Task
                     |> tag "msbuild.task.name" task.Name
                     |> tag "msbuild.task.assembly" task.FromAssembly
+                    |> BuildTelemetry.nodeId task
+                    |> BuildTelemetry.compilerTimings task
 
                 let error = firstError task
 
@@ -479,6 +484,7 @@ module Ingest =
                 |> setType NodeType.Task
                 |> tag "msbuild.task.name" details.Name
                 |> tag "msbuild.task.result" "skip"
+                |> tag "msbuild.task.skip.reason" "condition_false"
                 |> tag "skiptask.condition" details.Condition
                 |> tag "skiptask.condition.evaluation" details.Evaluation
                 |> addTimeBounds fakeBounds
@@ -487,10 +493,10 @@ module Ingest =
         match task with
         | Task task ->
             for project in childProjects task do
-                logProject project
+                logProject evaluations project
         | SkippedTask _ -> ()
 
-    and logTarget (t: Target) =
+    and logTarget evaluations (t: Target) =
         use tActivity =
             let activity =
                 MyActivitySource.CreateActivity("MSBuild Target", ActivityKind.Internal)
@@ -498,6 +504,8 @@ module Ingest =
                 |> sourceFilePath t
                 |> tag "msbuild.target.name" t.Name
                 |> setType Target
+                |> BuildTelemetry.nodeId t
+                |> BuildTelemetry.targetScheduling t
 
             if t.Skipped then
                 activity.AddTag("msbuild.target.result", "skip")
@@ -515,17 +523,44 @@ module Ingest =
             activity |> addDiagnosticEvents t |> start
         // todo: log inputs as tags?
         for task in t.Tasks do
-            logTask t task
+            logTask evaluations t task
 
-    and logProject (p: Project) =
+    and logProject (evaluations: Map<int, string * ActivityContext>) (p: Project) =
+        let links =
+            match Map.tryFind p.EvaluationId evaluations with
+            | Some (path, context) when
+                // StructuredLogger can fall back to the caller's evaluation ID.
+                String.Equals(
+                    path,
+                    p.ProjectFile,
+                    if OperatingSystem.IsWindows() then
+                        StringComparison.OrdinalIgnoreCase
+                    else
+                        StringComparison.Ordinal
+                )
+                && not (String.IsNullOrEmpty path)
+                ->
+                [ ActivityLink context ]
+            | _ -> []
+
         use projectActivity =
             let activity =
-                MyActivitySource.CreateActivity("MSBuild Project", ActivityKind.Internal)
+                MyActivitySource.CreateActivity(
+                    "MSBuild Project",
+                    ActivityKind.Internal,
+                    Activity.Current.Context,
+                    links = links
+                )
                 |> addTimeBounds p
                 |> sourceFilePath p
                 |> tag "msbuild.project.file.path" p.SourceFilePath
                 |> tag "msbuild.project.targets" p.TargetsText
+                |> BuildTelemetry.nodeId p
                 |> addGlobalProperties p
+
+            if p.EvaluationId >= 0 then
+                activity.SetTag("msbuild.evaluation.id", p.EvaluationId)
+                |> ignore
 
             let failedTarget =
                 p.Targets
@@ -553,9 +588,9 @@ module Ingest =
         // todo: log items as tags?
         // todo: log properties as tags?
         for target in p.Targets do
-            logTarget target
+            logTarget evaluations target
 
-    let private logExecution (p: Project seq) =
+    let private logExecution evaluations (p: Project seq) =
         let projects = p |> Seq.toArray
 
         if projects.Length > 0 then
@@ -572,7 +607,7 @@ module Ingest =
                 |> start
 
             for project in projects do
-                logProject project
+                logProject evaluations project
 
         ()
 
@@ -580,13 +615,13 @@ module Ingest =
     let upload (context: BuildContext) (b: Build) =
         use rootActivity = activityForBuild context b
 
-        logEvaluations b.EvaluationFolder
+        let evaluations = logEvaluations b.EvaluationFolder
 
-        logExecution (
-            b.Children
-            |> Seq.choose (function
-                | :? Project as p -> Some p
-                | _ -> None)
-        )
+        logExecution
+            evaluations
+            (b.Children
+             |> Seq.choose (function
+                 | :? Project as p -> Some p
+                 | _ -> None))
         // traverse the build, reporting things
         ()

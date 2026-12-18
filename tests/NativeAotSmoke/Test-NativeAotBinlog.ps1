@@ -12,6 +12,58 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Assert-NestedTelemetry($Output) {
+    $spans = $Output -split '(?m)(?=^Activity\.TraceId:)'
+    $projectSpans = @($spans | Where-Object { $_ -match '(?m)^Activity\.DisplayName:[ \t]+MSBuild Project[ \t]*\r?$' })
+    $evaluationSpans = $spans | Where-Object { $_ -match '(?m)^Activity\.DisplayName:[ \t]+MSBuild Project Evaluation[ \t]*\r?$' }
+    if ($projectSpans.Count -ne 2) {
+        throw "Expected spans for the outer and nested projects, but found $($projectSpans.Count).`n$Output"
+    }
+
+    foreach ($project in $projectSpans) {
+        if ($project -notmatch 'msbuild\.evaluation\.id:\s+(\d+)') {
+            throw "Project span is missing its evaluation ID.`n$project"
+        }
+        $evaluationId = $Matches[1]
+        $evaluation = $evaluationSpans | Where-Object { $_ -match "msbuild\.evaluation\.id:\s+$evaluationId\b" }
+        $spanId = [regex]::Match($evaluation, 'Activity\.SpanId:\s+([0-9a-f]{16})').Groups[1].Value
+        $traceId = [regex]::Match($evaluation, 'Activity\.TraceId:\s+([0-9a-f]{32})').Groups[1].Value
+        if (!$spanId -or !$traceId -or $project -notmatch "Activity\.Links:\s+$traceId $spanId\b") {
+            throw "Project span does not link to its evaluation span.`n$project"
+        }
+    }
+
+    $skipped = $spans | Where-Object { $_ -match 'msbuild\.target\.name:\s+UpToDate\b' }
+    foreach ($expected in @(
+        'msbuild\.node\.id:\s+[1-9]\d*',
+        'msbuild\.target\.skip\.reason:\s+outputs_up_to_date\b',
+        'msbuild\.target\.result:\s+skip\b',
+        'msbuild\.target\.build\.reason:\s+depends_on\b',
+        'msbuild\.target\.parent\.name:\s+NestedInner\b'
+    )) {
+        if ($skipped -notmatch $expected) {
+            throw "The skipped target is missing telemetry matching '$expected'.`n$Output"
+        }
+    }
+}
+
+function Assert-CompilerTelemetry($Output) {
+    $compiler = ($Output -split '(?m)(?=^Activity\.TraceId:)') |
+        Where-Object { $_ -match 'msbuild\.task\.name:\s+Csc\b' } |
+        Select-Object -First 1
+    foreach ($expected in @(
+        'msbuild\.compiler\.analyzer\.duration:\s+\d',
+        'msbuild\.compiler\.generator\.duration:\s+\d',
+        'msbuild\.compiler\.analyzer \[',
+        'msbuild\.compiler\.generator \[',
+        'msbuild\.compiler\.component\.name:\s+System\.Text\.RegularExpressions\.Generator\.RegexGenerator\b'
+    )) {
+        if ($compiler -notmatch $expected) {
+            throw "The compiler span is missing telemetry matching '$expected'.`n$Output"
+        }
+    }
+}
+
 $os = if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
         [System.Runtime.InteropServices.OSPlatform]::Windows)) {
     'win'
@@ -310,15 +362,12 @@ try {
     }
 
     $nestedBinlog = Join-Path $extractPath '15.binlog'
-    $nestedOutput = (& dotnet msbuild $fixture -t:NestedSmoke -nr:false $consoleDeclaration "-bl:$nestedBinlog" 2>&1 | Out-String)
+    $nestedOutput = (& dotnet msbuild $fixture -t:NestedSmoke -m:2 -nr:false $consoleDeclaration "-bl:$nestedBinlog" 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) {
         throw "The nested fixture failed with exit code $LASTEXITCODE.`n$nestedOutput"
     }
 
-    $nestedProjectCount = ([regex]::Matches($nestedOutput, '(?m)^Activity\.DisplayName:\s+MSBuild Project\s*$')).Count
-    if ($nestedProjectCount -ne 2) {
-        throw "Expected spans for the outer and nested projects, but found $nestedProjectCount.`n$nestedOutput"
-    }
+    Assert-NestedTelemetry $nestedOutput
 
     foreach ($expected in @(
         'msbuild\.project\.targets:\s+NestedInner\b',
@@ -334,7 +383,28 @@ try {
         }
     }
 
-    Write-Host "Live and replay exports preserve trace context, CI/VCS metadata, nested projects, diagnostics, and MSBuild failure status."
+    $replayedNestedOutput = (& $executable $nestedBinlog --console 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Nested fixture replay failed with exit code $LASTEXITCODE.`n$replayedNestedOutput"
+    }
+    Assert-NestedTelemetry $replayedNestedOutput
+
+    $compilerFixture = Join-Path $extractPath 'CompilerSmoke.csproj'
+    Copy-Item (Join-Path $PSScriptRoot 'CompilerSmoke.csproj'), (Join-Path $PSScriptRoot 'CompilerSmoke.cs') -Destination $extractPath
+    $compilerBinlog = Join-Path $extractPath '16.binlog'
+    $compilerOutput = (& dotnet build $compilerFixture -p:UseSharedCompilation=false -nr:false --tl:off $consoleDeclaration "-bl:$compilerBinlog" 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Compiler fixture failed with exit code $LASTEXITCODE.`n$compilerOutput"
+    }
+    Assert-CompilerTelemetry $compilerOutput
+
+    $replayedCompilerOutput = (& $executable $compilerBinlog --console 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Compiler fixture replay failed with exit code $LASTEXITCODE.`n$replayedCompilerOutput"
+    }
+    Assert-CompilerTelemetry $replayedCompilerOutput
+
+    Write-Host "Live and replay exports include linked project evaluations, incremental target reasons, and compiler timings."
     $testPassed = $true
 }
 finally {
