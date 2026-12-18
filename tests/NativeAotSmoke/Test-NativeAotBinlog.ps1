@@ -300,14 +300,41 @@ try {
         'msbuild\.error\.code:\s+MSB9999\b',
         'msbuild\.target\.result:\s+failure\b',
         'Activity\.DisplayName:\s+MSBuild Task\b',
-        'cicd\.pipeline\.task\.run\.result:\s+failure\b'
+        'cicd\.pipeline\.task\.run\.result:\s+failure\b',
+        'msbuild\.error \[',
+        'msbuild\.error\.count:\s+1\b'
     )) {
         if ($failureOutput -notmatch $expected) {
             throw "The failed build output was missing expected error telemetry matching '$expected'.`n$failureOutput"
         }
     }
 
-    Write-Host "Live and replay exports preserve trace context, CI/VCS metadata, and MSBuild failure status."
+    $nestedBinlog = Join-Path $extractPath '15.binlog'
+    $nestedOutput = (& dotnet msbuild $fixture -t:NestedSmoke -nr:false $consoleDeclaration "-bl:$nestedBinlog" 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "The nested fixture failed with exit code $LASTEXITCODE.`n$nestedOutput"
+    }
+
+    $nestedProjectCount = ([regex]::Matches($nestedOutput, '(?m)^Activity\.DisplayName:\s+MSBuild Project\s*$')).Count
+    if ($nestedProjectCount -ne 2) {
+        throw "Expected spans for the outer and nested projects, but found $nestedProjectCount.`n$nestedOutput"
+    }
+
+    foreach ($expected in @(
+        'msbuild\.project\.targets:\s+NestedInner\b',
+        'msbuild\.project\.configuration:\s+Release\b',
+        'msbuild\.project\.target_framework:\s+net11\.0\b',
+        'msbuild\.warning \[',
+        'msbuild\.diagnostic\.code:\s+MSB9998\b',
+        'msbuild\.diagnostic\.message:\s+Intentional logger warning fixture',
+        'msbuild\.warning\.count:\s+1\b'
+    )) {
+        if ($nestedOutput -notmatch $expected) {
+            throw "The nested build output was missing expected telemetry matching '$expected'.`n$nestedOutput"
+        }
+    }
+
+    Write-Host "Live and replay exports preserve trace context, CI/VCS metadata, nested projects, diagnostics, and MSBuild failure status."
     $testPassed = $true
 }
 finally {

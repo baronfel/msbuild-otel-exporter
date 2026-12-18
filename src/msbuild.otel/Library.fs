@@ -82,12 +82,20 @@ module Ingest =
 
     let private MyActivitySource = new ActivitySource("msbuild")
 
+    // StructuredLogger adds this code-less root error when a live build fails. It duplicates the real errors.
+    let private isSyntheticBuildFailure (diagnostic: AbstractDiagnostic) =
+        diagnostic :? Error
+        && diagnostic.Parent :? Build
+        && String.IsNullOrEmpty diagnostic.Code
+        && String.IsNullOrEmpty diagnostic.File
+        && diagnostic.Text = "Build failed."
+
     let private errorsIn (node: TreeNode) =
         let rec visit (current: TreeNode) =
             seq {
                 for child in current.Children do
                     match child with
-                    | :? Error as error -> yield error
+                    | :? Error as error when not (isSyntheticBuildFailure error) -> yield error
                     | :? TreeNode as child -> yield! visit child
                     | _ -> ()
             }
@@ -95,6 +103,98 @@ module Ingest =
         visit node
 
     let private firstError node = errorsIn node |> Seq.tryHead
+
+    let private warningsIn (node: TreeNode) =
+        let rec visit (current: TreeNode) =
+            seq {
+                for child in current.Children do
+                    match child with
+                    | :? Warning as warning -> yield warning
+                    | :? TreeNode as child -> yield! visit child
+                    | _ -> ()
+            }
+
+        visit node
+
+    let private isSpanNode (node: BaseNode) =
+        match node with
+        | :? Project
+        | :? Target
+        | :? Task
+        | :? ProjectEvaluation -> true
+        | _ -> false
+
+    // Each diagnostic belongs to the closest exported span, so the walk stops at nodes that get their own spans.
+    let private ownedDiagnostics (node: TreeNode) =
+        let rec visit (current: TreeNode) =
+            seq {
+                for child in current.Children do
+                    match child with
+                    | :? AbstractDiagnostic as diagnostic when isSyntheticBuildFailure diagnostic -> ()
+                    | :? AbstractDiagnostic as diagnostic -> yield diagnostic
+                    | child when isSpanNode child -> ()
+                    | :? TreeNode as child -> yield! visit child
+                    | _ -> ()
+            }
+
+        visit node
+
+    let private addDiagnosticEvents (node: TreeNode) (activity: Activity) =
+        for diagnostic in ownedDiagnostics node do
+            let name =
+                match diagnostic with
+                | :? Error -> "msbuild.error"
+                | _ -> "msbuild.warning"
+
+            let tags = ActivityTagsCollection()
+
+            if not (String.IsNullOrEmpty diagnostic.Code) then
+                tags.Add("msbuild.diagnostic.code", diagnostic.Code)
+
+            if not (String.IsNullOrEmpty diagnostic.Text) then
+                tags.Add("msbuild.diagnostic.message", diagnostic.Text)
+
+            if not (String.IsNullOrEmpty diagnostic.File) then
+                tags.Add("code.file.path", diagnostic.File)
+
+            if diagnostic.LineNumber > 0 then
+                tags.Add("code.line.number", diagnostic.LineNumber)
+
+            if diagnostic.ColumnNumber > 0 then
+                tags.Add("code.column.number", diagnostic.ColumnNumber)
+
+            let timestamp =
+                if diagnostic.Timestamp = DateTime.MinValue then
+                    activity.StartTimeUtc
+                else
+                    diagnostic.Timestamp.ToUniversalTime()
+
+            activity.AddEvent(ActivityEvent(name, DateTimeOffset(timestamp), tags))
+            |> ignore
+
+        activity
+
+    // Only well-known global properties are exported because arbitrary /p: values can contain secrets.
+    let private projectGlobalProperties =
+        [ "Configuration", "msbuild.project.configuration"
+          "Platform", "msbuild.project.platform"
+          "TargetFramework", "msbuild.project.target_framework"
+          "RuntimeIdentifier", "msbuild.project.runtime_identifier" ]
+
+    let private addGlobalProperties (p: Project) (activity: Activity) =
+        match p.GlobalProperties with
+        | null -> ()
+        | properties ->
+            for propertyName, attributeName in projectGlobalProperties do
+                properties
+                |> Seq.tryFind (fun property ->
+                    property.Key.Equals(propertyName, StringComparison.OrdinalIgnoreCase)
+                    && not (String.IsNullOrEmpty property.Value))
+                |> Option.iter (fun property ->
+                    activity.AddTag(attributeName, property.Value)
+                    |> ignore)
+
+        activity
 
     let private markFailure scope (error: Error option) (activity: Activity) =
         let errorType, errorCode =
@@ -155,7 +255,13 @@ module Ingest =
             markFailure "build" (Option.ofObj b.FirstError) a
             |> ignore
 
-        a |> start |> ignore
+        a.AddTag("msbuild.error.count", errorsIn b |> Seq.length)
+        |> ignore
+
+        a.AddTag("msbuild.warning.count", warningsIn b |> Seq.length)
+        |> ignore
+
+        a |> addDiagnosticEvents b |> start |> ignore
 
         Activity.Current <- a
         a
@@ -215,6 +321,7 @@ module Ingest =
             |> addTimeBounds e
             |> sourceFilePath e
             |> tag "msbuild.project.file.path" e.Name
+            |> addDiagnosticEvents e
             |> start
 
         if e.ImportsFolder.HasChildren then
@@ -247,7 +354,7 @@ module Ingest =
                   EndTime = lastEval.EndTime }
 
             use evalActivity =
-                MyActivitySource.CreateActivity("Evaluation", ActivityKind.Producer)
+                MyActivitySource.CreateActivity("MSBuild Evaluation", ActivityKind.Internal)
                 |> addTimeBounds bounds
                 |> start
 
@@ -321,7 +428,20 @@ module Ingest =
                 | _ -> None)
 
 
-    let logTask (t: Target) (task: TargetTask) =
+    let private childProjects (node: TreeNode) =
+        let rec visit (current: TreeNode) =
+            seq {
+                for child in current.Children do
+                    match child with
+                    | :? Project as project -> yield project
+                    | child when isSpanNode child -> ()
+                    | :? TreeNode as child -> yield! visit child
+                    | _ -> ()
+            }
+
+        visit node
+
+    let rec logTask (t: Target) (task: TargetTask) =
         use tActivity =
             match task with
             | Task task ->
@@ -348,7 +468,7 @@ module Ingest =
                 error
                 |> Option.iter (fun error -> markFailure "task" (Some error) activity |> ignore)
 
-                activity |> start
+                activity |> addDiagnosticEvents task |> start
             | SkippedTask details ->
                 // the message task doesn't have a start time, so we use the start time of the target to prevent the display from going all wonky
                 let fakeBounds =
@@ -364,9 +484,13 @@ module Ingest =
                 |> addTimeBounds fakeBounds
                 |> start
 
-        ()
+        match task with
+        | Task task ->
+            for project in childProjects task do
+                logProject project
+        | SkippedTask _ -> ()
 
-    let logTarget (t: Target) =
+    and logTarget (t: Target) =
         use tActivity =
             let activity =
                 MyActivitySource.CreateActivity("MSBuild Target", ActivityKind.Internal)
@@ -388,12 +512,12 @@ module Ingest =
                 activity.AddTag("msbuild.target.result", "success")
                 |> ignore
 
-            activity |> start
+            activity |> addDiagnosticEvents t |> start
         // todo: log inputs as tags?
         for task in t.Tasks do
             logTask t task
 
-    let logProject (p: Project) =
+    and logProject (p: Project) =
         use projectActivity =
             let activity =
                 MyActivitySource.CreateActivity("MSBuild Project", ActivityKind.Internal)
@@ -401,6 +525,7 @@ module Ingest =
                 |> sourceFilePath p
                 |> tag "msbuild.project.file.path" p.SourceFilePath
                 |> tag "msbuild.project.targets" p.TargetsText
+                |> addGlobalProperties p
 
             let failedTarget =
                 p.Targets
@@ -424,7 +549,7 @@ module Ingest =
                 activity.AddTag("msbuild.project.result", "success")
                 |> ignore
 
-            activity |> start
+            activity |> addDiagnosticEvents p |> start
         // todo: log items as tags?
         // todo: log properties as tags?
         for target in p.Targets do

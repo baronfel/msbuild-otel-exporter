@@ -57,6 +57,14 @@ For live builds that rewrite those variables, set `MSBUILD_OTEL_TRACEPARENT` and
 The tool adds CI and VCS resource attributes when it detects GitHub Actions or Azure Pipelines.
 For other CI systems, set their resource attributes with `OTEL_RESOURCE_ATTRIBUTES`.
 
+### Exported data
+
+Projects that an `MSBuild` task builds appear as child spans of that task.
+Project spans include the `Configuration`, `Platform`, `TargetFramework`, and `RuntimeIdentifier` global properties when MSBuild sets them.
+The tool does not export other global properties, because they can contain secrets.
+Errors and warnings appear as `msbuild.error` and `msbuild.warning` events on the closest project, target, or task span.
+The root span contains the `msbuild.error.count` and `msbuild.warning.count` attributes.
+
 ## Publishing
 
 Configure a NuGet trusted publishing policy for `.github/workflows/release.yml`.
