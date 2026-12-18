@@ -5,6 +5,7 @@
 - [About](#about)
 - [Getting Started](#getting-started)
 - [Usage](#usage)
+- [Exported data](#exported-data)
 - [Contributing](../CONTRIBUTING.md)
 
 ## About
@@ -57,13 +58,49 @@ For live builds that rewrite those variables, set `MSBUILD_OTEL_TRACEPARENT` and
 The tool adds CI and VCS resource attributes when it detects GitHub Actions or Azure Pipelines.
 For other CI systems, set their resource attributes with `OTEL_RESOURCE_ATTRIBUTES`.
 
-### Exported data
+## Exported data
+
+Live builds and binary log replay export traces from the `msbuild` instrumentation scope. All spans have the `Internal` kind.
+The exporter adds optional attributes only when the build supplies the data.
+
+| Span | Data | Attributes |
+|---|---|---|
+| `MSBuild` | Build version and source binary log path | `msbuild.version`, `code.file.path` |
+| `MSBuild` | Build-wide diagnostic counts | `msbuild.error.count`, `msbuild.warning.count` |
+| `MSBuild` | CI task name (`MSBuild`) and result (`success` or `failure`) | `cicd.pipeline.task.name`, `cicd.pipeline.task.run.result` |
+| `MSBuild Evaluation`, `MSBuild Execution` | Time from the first evaluation or project start to the last finish in that phase | No custom attributes |
+| `MSBuild Project Evaluation` | Evaluation identity, worker node ID, and source path | `msbuild.evaluation.id`, `msbuild.node.id`, `msbuild.project.file.path`, `code.file.path` |
+| `MSBuild Project` | Evaluation identity, worker node ID, project path, requested targets, and result (`success` or `failure`) | `msbuild.evaluation.id`, `msbuild.node.id`, `msbuild.project.file.path`, `msbuild.project.targets`, `msbuild.project.result`, `code.file.path` |
+| `MSBuild Project` | Allowlisted global properties: `Configuration`, `Platform`, `TargetFramework`, and `RuntimeIdentifier` | `msbuild.project.configuration`, `msbuild.project.platform`, `msbuild.project.target_framework`, `msbuild.project.runtime_identifier` |
+| `MSBuild Target` | Name, worker node ID, source path, and result (`success`, `failure`, or `skip`) | `msbuild.target.name`, `msbuild.node.id`, `code.file.path`, `msbuild.target.result`, `msbuild.type` |
+| `MSBuild Target` | Scheduling reason (`entry`, `depends_on`, `before_targets`, or `after_targets`) and triggering target, if available | `msbuild.target.build.reason`, `msbuild.target.parent.name` |
+| `MSBuild Target` | Skip reason (`condition_false`, `outputs_up_to_date`, `previously_built_successfully`, `previously_built_unsuccessfully`, or `unknown`) | `msbuild.target.skip.reason` |
+| `MSBuild Task` | Name, assembly, worker node ID, source location, and result (`success`, `failure`, or `skip`) | `msbuild.task.name`, `msbuild.task.assembly`, `msbuild.node.id`, `code.file.path`, `code.line.number`, `msbuild.task.result`, `msbuild.type` |
+| `MSBuild Task` | Skip reason (`condition_false`), condition, and evaluated condition, when the log contains a task skip message | `msbuild.task.skip.reason`, `skiptask.condition`, `skiptask.condition.evaluation` |
+| `MSBuild Task` (`Csc`) | Roslyn's total analyzer and source generator time, in seconds | `msbuild.compiler.analyzer.duration`, `msbuild.compiler.generator.duration` |
+| `MSBuild Import` | Imported path or skip information, plus source location | `msbuild.import.path`, `msbuild.import.skipped`, `noimport.condition`, `noimport.condition.evaluation`, `code.file.path`, `code.line.number`, `code.column.number`, `msbuild.type` |
+| Failed build, project, target, or task | `Error` span status, error type, and MSBuild error code when available | `error.type`, `msbuild.error.code` |
 
 Projects that an `MSBuild` task builds appear as child spans of that task.
-Project spans include the `Configuration`, `Platform`, `TargetFramework`, and `RuntimeIdentifier` global properties when MSBuild sets them.
-The tool does not export other global properties, because they can contain secrets.
-Errors and warnings appear as `msbuild.error` and `msbuild.warning` events on the closest project, target, or task span.
-The root span contains the `msbuild.error.count` and `msbuild.warning.count` attributes.
+An execution project span links to its matching project evaluation span when both are available. The link does not change the execution span's parent.
+Worker node IDs show where work ran. The exporter does not report task yield or reacquire intervals because those are not recorded in the build log.
+
+| Span event | Data | Event attributes |
+|---|---|---|
+| `msbuild.warning`, `msbuild.error` | MSBuild diagnostic on its nearest build, evaluation, project, target, or task span | `msbuild.diagnostic.code`, `msbuild.diagnostic.message`, `code.file.path`, `code.line.number`, `code.column.number` |
+| `msbuild.compiler.analyzer`, `msbuild.compiler.generator` | Component time in seconds, reported at compiler completion. `upper_bound` is `true` for a value reported as less than the displayed time. | `msbuild.compiler.component.name`, `msbuild.compiler.component.assembly`, `msbuild.compiler.duration`, `msbuild.compiler.duration.upper_bound` |
+
+Set `ReportAnalyzer=true` (for example, `-p:ReportAnalyzer=true`) to collect Roslyn timings. Replay can only export timings present in the binary log.
+Analyzer time is cumulative and can exceed the compiler's wall-clock duration.
+The exporter does not send arbitrary global properties. Review diagnostic messages, file paths, and skip conditions before exporting traces to a shared collector.
+
+| Resource data | Attributes |
+|---|---|
+| Exporting service identity | `service.name`, `service.version`, `service.instance.id` |
+| OpenTelemetry SDK identity | `telemetry.sdk.name`, `telemetry.sdk.language`, `telemetry.sdk.version` |
+| Detected GitHub Actions or Azure Pipelines run | `cicd.pipeline.action.name`, `cicd.pipeline.name`, `cicd.pipeline.run.id`, `cicd.pipeline.run.url.full`, `cicd.worker.id`, `cicd.worker.name` |
+| Detected source repository and revision | `vcs.repository.url.full`, `vcs.ref.head.revision`, `vcs.ref.head.name`, `vcs.ref.type` |
+| User-defined resource values | Keys set in `OTEL_RESOURCE_ATTRIBUTES` |
 
 ## Publishing
 
