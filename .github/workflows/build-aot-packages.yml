@@ -19,8 +19,10 @@ jobs:
         uses: actions/setup-dotnet@v4
 
       - name: Build RID-less AOT package
+        # Platform jobs build the RID-specific AOT packages. Keep this job to the single RID-less shim package.
         run: |
           dotnet pack src/msbuild.otel.harness/msbuild.otel.harness.fsproj \
+            -p:CreateRidSpecificToolPackages=false \
             /bl:pack-agnostic.binlog
 
       - name: Validate RID package mappings
@@ -34,7 +36,7 @@ jobs:
             exit 1
           fi
 
-          settings="$(unzip -p "${packages[0]}" tools/net10.0/any/DotnetToolSettings.xml)"
+          settings="$(unzip -p "${packages[0]}" tools/any/any/DotnetToolSettings.xml)"
           for rid in linux-x64 linux-arm64 win-x64 win-arm64 osx-x64 osx-arm64; do
             mapping="RuntimeIdentifier=\"$rid\" Id=\"msbuild.otel.harness.$rid\""
             if ! grep -Fq "$mapping" <<< "$settings"; then
@@ -95,7 +97,7 @@ jobs:
             --runtime linux-arm64 \
             /bl:pack-linux-arm64.binlog
 
-      - name: Smoke test Linux AOT binlog ingestion
+      - name: Smoke test Linux binlog ingestion and live logging
         shell: pwsh
         run: |
           $rid = "linux-$('${{ runner.arch }}'.ToLowerInvariant())"
@@ -131,7 +133,7 @@ jobs:
             --runtime win-arm64 `
             /bl:pack-win-arm64.binlog
 
-      - name: Smoke test Windows AOT binlog ingestion
+      - name: Smoke test Windows binlog ingestion and live logging
         shell: pwsh
         run: |
           $rid = "win-$('${{ runner.arch }}'.ToLowerInvariant())"
@@ -167,7 +169,7 @@ jobs:
             --runtime osx-arm64 \
             /bl:pack-osx-arm64.binlog
 
-      - name: Smoke test macOS AOT binlog ingestion
+      - name: Smoke test macOS binlog ingestion and live logging
         shell: pwsh
         run: |
           $rid = "osx-$('${{ runner.arch }}'.ToLowerInvariant())"

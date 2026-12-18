@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Bundle a managed MSBuild logger in the Native AOT tool packages.
+- Add `msbsl-otel logger` to print the MSBuild logger argument for live builds.
+
+### Changed
+
+- Target .NET 11 and update the MSBuild dependencies.
+
 ## [0.0.3] - 2026-08-10
 
 ### Added

@@ -1,18 +1,12 @@
-﻿
-open msbuild.otel
+﻿open msbuild.otel
 
-open OpenTelemetry
 open OpenTelemetry.Exporter
-open OpenTelemetry.Resources
-open OpenTelemetry.Trace
+open System
 open System.CommandLine
-open System.CommandLine.Parsing
 open System.IO
 
-let file = System.IO.Path.Combine (__SOURCE_DIRECTORY__,  "msbuild.binlog")
-
-
-let root = RootCommand("Translates MSBuild structured log files to OpenTelemetry spans.")
+let root =
+    RootCommand("Exports OpenTelemetry spans from MSBuild builds and binary logs.")
 
 let fileArgument = Argument<FileInfo>("logFile")
 fileArgument.Description <- "The MSBuild structured log file to parse"
@@ -34,59 +28,84 @@ oltpEndpointOption.Description <- "The OpenTelemetry endpoint to use for the spa
 oltpEndpointOption.Arity <- ArgumentArity.ExactlyOne
 root.Options.Add oltpEndpointOption
 
-let oltpHeaderOption = Option<string[]>("--oltp-header", [||])
-oltpHeaderOption.Description <- "Allows for adding arbitrary headers in a key=value format. Use this option multiple times for multiple header values."
+let oltpHeaderOption = Option<string []>("--oltp-header", [||])
+
+oltpHeaderOption.Description <-
+    "Allows for adding arbitrary headers in a key=value format. Use this option multiple times for multiple header values."
+
 oltpHeaderOption.Arity <- ArgumentArity.ZeroOrMore
 oltpHeaderOption.AllowMultipleArgumentsPerToken <- false
 root.Options.Add oltpHeaderOption
 
 
-let version = 
-    string (System.Reflection.Assembly.GetExecutingAssembly().GetName().Version)
+let version =
+    string (
+        Reflection.Assembly.GetExecutingAssembly().GetName()
+            .Version
+    )
 
-let upload (filePath: FileInfo) (serviceName: string) (tracerP: TracerProvider) = 
-    if not filePath.Exists then failwithf $"File {filePath.FullName} does not exist"
+root.SetAction (fun parseResult ->
+    let filePath = parseResult.GetRequiredValue fileArgument
 
-    let tracer = tracerP.GetTracer(serviceName, version)
-    Ingest.read filePath.FullName
-    |> Ingest.analyze
-    |> Ingest.upload tracer
+    if not filePath.Exists then
+        Console.Error.WriteLine($"MSBuild binary log '{filePath.FullName}' does not exist.")
+        1
+    else
+        let serviceName = parseResult.GetValue serviceNameOption
+        let useConsole = parseResult.GetValue consoleOption
+        let useOtlp = not (isNull (parseResult.GetResult oltpEndpointOption))
 
-    tracerP.ForceFlush() |> ignore
+        let oltpHeaders =
+            parseResult.GetValue oltpHeaderOption
+            |> Option.ofObj
+            |> Option.defaultValue [||]
 
-let makeTracer (parseResult: ParseResult) =
-    let serviceName = parseResult.GetValue serviceNameOption
-    let useConsole = parseResult.GetValue consoleOption
-    let useOltp = not (isNull (parseResult.GetResult oltpEndpointOption))
-    let oltpHeaders =
-        match parseResult.GetValue oltpHeaderOption with
-        | null -> [||]
-        | headers -> headers
+        let configureOtlp =
+            Action<OtlpExporterOptions> (fun o ->
+                o.Endpoint <- Uri(parseResult.GetValue oltpEndpointOption)
+                o.Headers <- String.concat "," oltpHeaders)
 
-    let mutable builder = 
-        Sdk.CreateTracerProviderBuilder()
-            .AddSource("msbuild")
-            .SetSampler(AlwaysOnSampler()) // want to send every span
-            .SetResourceBuilder(
-                ResourceBuilder.CreateDefault()
-                    .AddService(serviceName = serviceName, serviceVersion = version))
+        use provider =
+            Export.createProvider serviceName version useConsole useOtlp configureOtlp
 
-    if useConsole then 
-        builder <- builder.AddConsoleExporter()
-    if useOltp then 
-        builder <- builder.AddOtlpExporter(fun o -> 
-            o.Endpoint <- System.Uri (parseResult.GetValue oltpEndpointOption)
-            o.Headers <- String.concat "," oltpHeaders
+        Ingest.read filePath.FullName
+        |> Export.upload provider
+
+        0)
+
+let logger =
+    Command("logger", "Print the MSBuild logger argument for the bundled OpenTelemetry logger.")
+
+let loggerConsoleOption = Option<bool>("--console", [||])
+loggerConsoleOption.Description <- "Export spans to the console instead of OTLP."
+logger.Options.Add loggerConsoleOption
+root.Subcommands.Add logger
+
+logger.SetAction (fun parseResult ->
+    let assemblyPath =
+        Path.Combine(AppContext.BaseDirectory, "logger", "msbuild.otel.dll")
+
+    if not (File.Exists assemblyPath) then
+        Console.Error.WriteLine($"The bundled logger was not found at '{assemblyPath}'. Reinstall the msbsl-otel tool.")
+        1
+    elif
+        assemblyPath.IndexOfAny([| ','; ';'; '"'; '\r'; '\n' |])
+        >= 0
+    then
+        Console.Error.WriteLine(
+            "The logger path contains a character that MSBuild cannot read in a logger declaration. Install the tool in a different directory."
         )
 
-    builder.Build()
+        1
+    else
+        let parameters =
+            if parseResult.GetValue loggerConsoleOption then
+                ";console"
+            else
+                ""
 
-root.SetAction(fun parseResult ->
-    let filePath = parseResult.GetRequiredValue fileArgument
-    let serviceName = parseResult.GetValue serviceNameOption
-    use tracerProvider = makeTracer parseResult
-    upload filePath serviceName tracerProvider)
+        printfn $"-logger:msbuild.otel.LiveLogger,{assemblyPath}{parameters}"
+        0)
 
 [<EntryPoint>]
-let main argv =
-    root.Parse(argv).Invoke()
+let main argv = root.Parse(argv).Invoke()

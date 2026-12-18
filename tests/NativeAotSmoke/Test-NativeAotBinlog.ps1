@@ -41,7 +41,7 @@ if ($RuntimeIdentifier -ne $hostRuntimeIdentifier) {
 
 $package = (Resolve-Path $PackagePath).Path
 $binlog = (Resolve-Path $BinlogPath).Path
-$extractPath = Join-Path ([System.IO.Path]::GetTempPath()) "msbuild-otel-aot-$([guid]::NewGuid())"
+$extractPath = Join-Path ([System.IO.Path]::GetTempPath()) "msbuild otel aot $([guid]::NewGuid())"
 
 try {
     [System.IO.Compression.ZipFile]::ExtractToDirectory($package, $extractPath)
@@ -84,6 +84,40 @@ try {
     }
 
     Write-Host "Native AOT ingestion emitted $($spanNames.Count) spans, including the fixture target and task."
+
+    $missingBinlog = Join-Path $extractPath 'missing.binlog'
+    $output = (& $executable $missingBinlog --console 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 1 -or $output -notlike "*MSBuild binary log '$missingBinlog' does not exist.*") {
+        throw "The tool did not report the missing binary log as an input error.`n$output"
+    }
+
+    $assemblyPath = Join-Path (Split-Path $executable) 'logger/msbuild.otel.dll'
+    $expectedDeclaration = "-logger:msbuild.otel.LiveLogger,$assemblyPath"
+    $declaration = & $executable logger
+    if ($LASTEXITCODE -ne 0 -or "$declaration" -cne $expectedDeclaration) {
+        throw "The tool did not print the expected MSBuild logger argument: $declaration"
+    }
+
+    $consoleDeclaration = & $executable logger --console
+    if ($LASTEXITCODE -ne 0 -or "$consoleDeclaration" -cne "$expectedDeclaration;console") {
+        throw "The tool did not print the expected console logger argument: $consoleDeclaration"
+    }
+
+    $fixture = Join-Path $PSScriptRoot 'fixture.proj'
+    $liveBinlog = Join-Path $extractPath '1.binlog'
+    $output = (& dotnet msbuild $fixture -t:AotSmoke -nr:false $consoleDeclaration "-bl:$liveBinlog" 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "MSBuild could not run with the bundled logger (exit code $LASTEXITCODE).`n$output"
+    }
+
+    $liveSpanNames = [regex]::Matches($output, '(?m)^Activity\.DisplayName:\s*(.+?)\s*$') |
+        ForEach-Object { $_.Groups[1].Value }
+    $missingSpanNames = (@('build') + $requiredSpanNames) | Where-Object { $_ -notin $liveSpanNames }
+    if ($missingSpanNames.Count -gt 0) {
+        throw "The live logger did not emit the expected spans: $($missingSpanNames -join ', ').`n$output"
+    }
+
+    Write-Host "The bundled logger exported the live build, target, and task spans."
 }
 finally {
     if (Test-Path -LiteralPath $extractPath) {

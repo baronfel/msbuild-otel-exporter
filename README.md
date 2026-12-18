@@ -9,45 +9,49 @@
 
 ## About
 
-This project provides a library for parsing MSBuild Structured logs and a Native AOT .NET tool for performing that same task.
+This project exports MSBuild spans to OpenTelemetry. The Native AOT tool reads binary logs and includes a managed logger for live builds.
 
 ## Getting Started
 
 ### Prerequisites
 
-You'll need the .NET 10 SDK or greater installed to run the dotnet tool.
+Use the .NET 11 SDK to build this repository and to load the live logger with `dotnet msbuild` or `dotnet build`.
 
 ### Installing
 
-Install the tool with `dotnet tool install msbuild.otel.harness` (NAME TBD)
+Install the tool with `dotnet tool install --global msbuild.otel.harness`.
 
 ## Usage
 
-See the `--help` output for details. You can export spans to the console or an OTLP-compatible endpoint:
+### Export from a binary log
+
+Run `msbsl-otel build.binlog --console` to export spans to the console.
+Use `msbsl-otel --help` for all options:
 
 * `--console`, to emit spans to stdout
 * `--oltp-endpoint <endpoint>`, to emit spans to an OTLP-compatible instance
 * `--oltp-header <oltp=header>`, to emit additional headers to an OTLP-compatible instance (for example authentication headers)
 
-Full Help:
+### Export during a build
 
+Run `msbsl-otel logger` to print the complete MSBuild `-logger:` argument.
+Pass the output as one argument to keep spaces in the DLL path intact.
+
+PowerShell:
+
+```powershell
+dotnet build (msbsl-otel logger --console)
 ```
-Description:
-  Translates MSBuild structured log files to OpenTelemetry spans.
 
-Usage:
-  msbuild.otel.harness <logFile> [options]
+Bash:
 
-Arguments:
-  <logFile>  The MSBuild structured log file to parse
-
-Options:
-  --serviceName <serviceName>      The OpenTelemetry service name to use for the spans. [default: msbuild]
-  --console                        Log the emitted spans to the console
-  --oltp-endpoint <oltp-endpoint>  The OpenTelemetry endpoint to use for the spans.
-  --oltp-header <oltp-header>      Allows for adding arbitrary headers in a key=value format. Use this option multiple times for multiple header values.
-  -?, -h, --help                   Show help and usage information
+```bash
+dotnet build "$(msbsl-otel logger --console)"
 ```
+
+The logger collects build events in memory and exports spans when the build ends. It does not need a binary log.
+Omit `--console` to export through OTLP. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to select the collector.
+The logger also reads `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_SERVICE_NAME`.
 
 ## Publishing
 
