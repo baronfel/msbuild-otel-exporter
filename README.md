@@ -5,7 +5,7 @@
 - [About](#about)
 - [Getting Started](#getting-started)
 - [Usage](#usage)
-- [Exported data](#exported-data)
+- [Exported data](#exported-data): [Traces](#traces), [Metrics](#metrics), [Logs](#logs), [Resource attributes](#resource-attributes)
 - [Contributing](../CONTRIBUTING.md)
 
 ## About
@@ -72,9 +72,10 @@ The tool and the logger export traces, metrics, and logs by default. Disable a s
 * For a live build, use the same options with `msbsl-otel logger`. The command adds `Traces=false`, `Metrics=false`, or `Logs=false` to the logger parameters.
 
 You must enable at least one signal.
-The span duration threshold applies only to traces. Metrics and logs include every evaluation, project, target, task, and diagnostic.
-A log record refers to the span of its diagnostic owner. If the exporter omits that span, the log record refers to the nearest exported ancestor.
+The span duration threshold applies only to traces. It does not filter [metrics](#metrics) or [logs](#logs).
 When `--oltp-endpoint` is set, all enabled signals use that endpoint.
+
+To inspect metrics and logs without spans, run `msbsl-otel build.binlog --console --traces false`.
 
 ### Span duration threshold
 
@@ -104,6 +105,8 @@ Replay cannot add profiler data to a binary log that MSBuild recorded without pr
 
 Live builds and binary log replay export traces, metrics, and logs from the `msbuild` instrumentation scope. All spans have the `Internal` kind.
 The exporter adds optional attributes only when the build supplies the data.
+
+### Traces
 
 | Span | Data | Attributes |
 |---|---|---|
@@ -143,21 +146,47 @@ The exporter reads restore data from NuGet's English log messages. A localized N
 NuGet records HTTP responses only for requests that it does not serve from its HTTP cache. Concurrent requests can make the total HTTP time longer than the restore.
 The exporter does not send arbitrary global properties. Review diagnostic messages, file paths, and skip conditions before exporting traces to a shared collector.
 
+### Metrics
+
+The exporter records one duration measurement per build, project evaluation, project build request, target, and executed task. Durations are elapsed time in seconds and include child work. Nested or parallel operations can overlap, so their durations do not add up to the build duration.
+
 | Metric | Type and unit | Data | Attributes |
 |---|---|---|---|
-| `msbuild.build.duration` | Histogram, `s` | Build duration | `msbuild.build.result` |
+| `msbuild.build.duration` | Histogram, `s` | Total build duration | `msbuild.build.result` (`success` or `failure`) |
 | `msbuild.evaluation.duration` | Histogram, `s` | Project evaluation duration | `msbuild.project.file.path` |
-| `msbuild.project.duration` | Histogram, `s` | Project build request duration | `msbuild.project.file.path`, `msbuild.project.result` |
-| `msbuild.target.duration` | Histogram, `s` | Target duration, including skipped targets | `msbuild.target.name`, `msbuild.target.result` |
-| `msbuild.task.duration` | Histogram, `s` | Task duration | `msbuild.task.name`, `msbuild.task.result` |
+| `msbuild.project.duration` | Histogram, `s` | Project build request duration | `msbuild.project.file.path`, `msbuild.project.result` (`success` or `failure`) |
+| `msbuild.target.duration` | Histogram, `s` | Target duration, including skipped targets | `msbuild.target.name`, `msbuild.target.result` (`success`, `failure`, or `skip`) |
+| `msbuild.task.duration` | Histogram, `s` | Executed task duration. Tasks skipped because a condition was false do not contribute. | `msbuild.task.name`, `msbuild.task.result` (`success` or `failure`) |
 | `msbuild.diagnostics` | Counter, `{diagnostic}` | Number of errors and warnings | `msbuild.diagnostic.severity` (`error` or `warning`), `msbuild.diagnostic.code` |
 
-Result attributes have the same values as the span attributes. Metric points have the export time, not the build time.
-For replay, each export reports one cumulative collection for the binary log.
+The counter increases by one for each diagnostic, even when the diagnostic also appears as a span event.
+Metric timestamps reflect collection time, not the time of the original build.
+Replaying the same binary log again records its measurements again.
 
-| Log record | Severity | Data | Attributes |
-|---|---|---|---|
-| `msbuild.error`, `msbuild.warning` (event name) | `Error`, `Warning` | One MSBuild diagnostic. The body is the diagnostic message. The timestamp is the time that MSBuild reported the diagnostic. | `msbuild.diagnostic.code`, `msbuild.diagnostic.message`, `msbuild.project.file.path`, `code.file.path`, `code.line.number`, `code.column.number` |
+### Logs
+
+The exporter emits one OpenTelemetry log record per MSBuild error or warning. It does not emit ordinary MSBuild messages as log records.
+
+| Event name | Event ID | Severity |
+|---|---|---|
+| `msbuild.error` | `1` | Error |
+| `msbuild.warning` | `2` | Warning |
+
+The record body contains the diagnostic message. The timestamp is the original MSBuild timestamp. If MSBuild did not record a timestamp, the exporter uses the start time of the associated build operation.
+
+| Log attribute | Data |
+|---|---|
+| `msbuild.diagnostic.code` | MSBuild diagnostic code, for example `MSB4018` |
+| `msbuild.diagnostic.message` | Diagnostic message |
+| `msbuild.project.file.path` | Path to the project that reported the diagnostic |
+| `code.file.path` | Path to the file named in the diagnostic |
+| `code.line.number`, `code.column.number` | Source line and column |
+
+When traces are enabled, each record includes the trace and span IDs of the operation that owns the diagnostic.
+If the duration threshold omits that span, the record uses the nearest exported ancestor span.
+Review diagnostic messages and file paths before exporting logs to a shared collector.
+
+### Resource attributes
 
 | Resource data | Attributes |
 |---|---|
