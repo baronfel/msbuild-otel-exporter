@@ -174,7 +174,7 @@ $binlog = (Resolve-Path $BinlogPath).Path
 $tempPath = [System.IO.Path]::GetTempPath()
 if ($IsMacOS) {
     # The native app resolves /var to /private/var when locating its bundled logger.
-    $physicalTempPath = & /usr/bin/realpath $tempPath
+    $physicalTempPath = & /bin/sh -c 'cd -P "$1" && pwd -P' sh $tempPath
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($physicalTempPath)) {
         throw "Could not resolve the macOS temporary directory '$tempPath'."
     }
