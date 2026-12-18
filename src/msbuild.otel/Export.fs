@@ -6,7 +6,7 @@ open OpenTelemetry.Resources
 open OpenTelemetry.Trace
 
 module Export =
-    let createProvider serviceName serviceVersion useConsole useOtlp configureOtlp =
+    let createProvider (context: BuildContext) serviceName serviceVersion useConsole useOtlp configureOtlp =
         let builder =
             Sdk
                 .CreateTracerProviderBuilder()
@@ -16,6 +16,7 @@ module Export =
                     ResourceBuilder
                         .CreateDefault()
                         .AddService(serviceName = serviceName, serviceVersion = serviceVersion)
+                        .AddAttributes(context.ResourceAttributes)
                 )
 
         if useConsole then
@@ -26,8 +27,8 @@ module Export =
 
         builder.Build()
 
-    let upload (provider: TracerProvider) build =
-        build |> Ingest.analyze |> Ingest.upload
+    let upload (context: BuildContext) (provider: TracerProvider) build =
+        build |> Ingest.analyze |> Ingest.upload context
 
         if not (provider.ForceFlush()) then
             Console.Error.WriteLine("Could not flush all OpenTelemetry spans.")

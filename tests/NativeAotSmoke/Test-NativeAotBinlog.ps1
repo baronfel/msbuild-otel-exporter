@@ -42,6 +42,7 @@ if ($RuntimeIdentifier -ne $hostRuntimeIdentifier) {
 $package = (Resolve-Path $PackagePath).Path
 $binlog = (Resolve-Path $BinlogPath).Path
 $extractPath = Join-Path ([System.IO.Path]::GetTempPath()) "msbuild otel aot $([guid]::NewGuid())"
+$testPassed = $false
 
 try {
     [System.IO.Compression.ZipFile]::ExtractToDirectory($package, $extractPath)
@@ -65,15 +66,36 @@ try {
         }
     }
 
-    $output = (& $executable $binlog --console 2>&1 | Out-String)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Native AOT harness failed with exit code $LASTEXITCODE.`n$output"
+    $traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
+    $parentSpanId = '00f067aa0ba902b7'
+    $previousTraceparent = [Environment]::GetEnvironmentVariable('TRACEPARENT', 'Process')
+    $previousTracestate = [Environment]::GetEnvironmentVariable('TRACESTATE', 'Process')
+    $previousExplicitTraceparent = [Environment]::GetEnvironmentVariable('MSBUILD_OTEL_TRACEPARENT', 'Process')
+    $previousExplicitTracestate = [Environment]::GetEnvironmentVariable('MSBUILD_OTEL_TRACESTATE', 'Process')
+    [Environment]::SetEnvironmentVariable('TRACEPARENT', "00-$traceId-$parentSpanId-01", 'Process')
+    [Environment]::SetEnvironmentVariable('TRACESTATE', '', 'Process')
+    [Environment]::SetEnvironmentVariable('MSBUILD_OTEL_TRACEPARENT', "00-$traceId-$parentSpanId-01", 'Process')
+    [Environment]::SetEnvironmentVariable('MSBUILD_OTEL_TRACESTATE', '', 'Process')
+
+    try {
+        $output = (& $executable $binlog --console 2>&1 | Out-String)
+        $replayExitCode = $LASTEXITCODE
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable('TRACEPARENT', $previousTraceparent, 'Process')
+        [Environment]::SetEnvironmentVariable('TRACESTATE', $previousTracestate, 'Process')
+        [Environment]::SetEnvironmentVariable('MSBUILD_OTEL_TRACEPARENT', $previousExplicitTraceparent, 'Process')
+        [Environment]::SetEnvironmentVariable('MSBUILD_OTEL_TRACESTATE', $previousExplicitTracestate, 'Process')
+    }
+
+    if ($replayExitCode -ne 0) {
+        throw "Native AOT harness failed with exit code $replayExitCode.`n$output"
     }
 
     $spanNames = [regex]::Matches($output, '(?m)^Activity\.DisplayName:\s*(.+?)\s*$') |
         ForEach-Object { $_.Groups[1].Value }
 
-    $requiredSpanNames = @('AotSmoke', 'Message: Native AOT binlog ingestion fixture')
+    $requiredSpanNames = @('MSBuild Target', 'MSBuild Task')
     $missingSpanNames = $requiredSpanNames | Where-Object { $_ -notin $spanNames }
     if ($missingSpanNames.Count -gt 0) {
         throw "Native AOT ingestion emitted $($spanNames.Count) span(s), but was missing: $($missingSpanNames -join ', ').`nEmitted spans: $($spanNames -join ', ')`n$output"
@@ -83,7 +105,97 @@ try {
         throw "Native AOT ingestion emitted only $($spanNames.Count) span(s)."
     }
 
+    foreach ($expected in @(
+        'Activity.DisplayName:        MSBuild',
+        "Activity.TraceId:            $traceId",
+        "Activity.ParentSpanId:       $parentSpanId",
+        'Activity.Kind:               Internal'
+    )) {
+        if ($output -notlike "*$expected*") {
+            throw "Binlog replay output was missing expected trace data '$expected'.`n$output"
+        }
+    }
+
+    if ($output -match 'Activity\.StatusCode:\s+Ok') {
+        throw "Successful spans must leave status unset.`n$output"
+    }
+
+    $azureEnvironment = @{
+        TRACEPARENT = ''
+        TRACESTATE = ''
+        MSBUILD_OTEL_TRACEPARENT = ''
+        MSBUILD_OTEL_TRACESTATE = ''
+        GITHUB_ACTIONS = ''
+        TF_BUILD = 'True'
+        BUILD_DEFINITIONNAME = 'Azure smoke test'
+        BUILD_BUILDID = '228'
+        BUILD_BUILDURI = 'https://dev.azure.com/contoso/project/_build/results?buildId=228'
+        AGENT_ID = '42'
+        AGENT_NAME = 'Azure smoke runner'
+        BUILD_REPOSITORY_URI = 'https://dev.azure.com/contoso/project/_git/repo.git'
+        BUILD_SOURCEVERSION = '9d59409acf479dfa0df1aa568182e43e43df8bbe'
+        BUILD_SOURCEBRANCH = 'refs/heads/main'
+    }
+    $azureOriginalEnvironment = @{}
+    foreach ($name in $azureEnvironment.Keys) {
+        $azureOriginalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        [Environment]::SetEnvironmentVariable($name, $azureEnvironment[$name], 'Process')
+    }
+
+    try {
+        $azureOutput = (& $executable $binlog --console 2>&1 | Out-String)
+        $azureExitCode = $LASTEXITCODE
+    }
+    finally {
+        foreach ($name in $azureEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $azureOriginalEnvironment[$name], 'Process')
+        }
+    }
+
+    if ($azureExitCode -ne 0) {
+        throw "Azure Pipelines context replay failed with exit code $azureExitCode.`n$azureOutput"
+    }
+
+    foreach ($expected in @(
+        'cicd.pipeline.name: Azure smoke test',
+        'cicd.pipeline.run.id: 228',
+        'cicd.pipeline.run.url.full: https://dev.azure.com/contoso/project/_build/results?buildId=228',
+        'cicd.worker.id: 42',
+        'cicd.worker.name: Azure smoke runner',
+        'vcs.repository.url.full: https://dev.azure.com/contoso/project/_git/repo',
+        'vcs.ref.head.revision: 9d59409acf479dfa0df1aa568182e43e43df8bbe',
+        'vcs.ref.head.name: main',
+        'vcs.ref.type: branch'
+    )) {
+        if ($azureOutput -notlike "*$expected*") {
+            throw "Azure Pipelines context was missing expected resource attribute '$expected'.`n$azureOutput"
+        }
+    }
+
     Write-Host "Native AOT ingestion emitted $($spanNames.Count) spans, including the fixture target and task."
+
+    $previousTraceparent = [Environment]::GetEnvironmentVariable('TRACEPARENT', 'Process')
+    $previousTracestate = [Environment]::GetEnvironmentVariable('TRACESTATE', 'Process')
+    $previousExplicitTraceparent = [Environment]::GetEnvironmentVariable('MSBUILD_OTEL_TRACEPARENT', 'Process')
+    $previousExplicitTracestate = [Environment]::GetEnvironmentVariable('MSBUILD_OTEL_TRACESTATE', 'Process')
+    [Environment]::SetEnvironmentVariable('TRACEPARENT', 'invalid-trace-context', 'Process')
+    [Environment]::SetEnvironmentVariable('TRACESTATE', '', 'Process')
+    [Environment]::SetEnvironmentVariable('MSBUILD_OTEL_TRACEPARENT', $null, 'Process')
+    [Environment]::SetEnvironmentVariable('MSBUILD_OTEL_TRACESTATE', $null, 'Process')
+    try {
+        $output = (& $executable $binlog --console 2>&1 | Out-String)
+        $invalidContextExitCode = $LASTEXITCODE
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable('TRACEPARENT', $previousTraceparent, 'Process')
+        [Environment]::SetEnvironmentVariable('TRACESTATE', $previousTracestate, 'Process')
+        [Environment]::SetEnvironmentVariable('MSBUILD_OTEL_TRACEPARENT', $previousExplicitTraceparent, 'Process')
+        [Environment]::SetEnvironmentVariable('MSBUILD_OTEL_TRACESTATE', $previousExplicitTracestate, 'Process')
+    }
+
+    if ($invalidContextExitCode -ne 2 -or $output -notlike '*TRACEPARENT is not a valid W3C traceparent.*') {
+        throw "The tool did not report invalid trace context as an input error.`n$output"
+    }
 
     $missingBinlog = Join-Path $extractPath 'missing.binlog'
     $output = (& $executable $missingBinlog --console 2>&1 | Out-String)
@@ -104,23 +216,105 @@ try {
     }
 
     $fixture = Join-Path $PSScriptRoot 'fixture.proj'
-    $liveBinlog = Join-Path $extractPath '1.binlog'
-    $output = (& dotnet msbuild $fixture -t:AotSmoke -nr:false $consoleDeclaration "-bl:$liveBinlog" 2>&1 | Out-String)
+    $liveBinlog = Join-Path $extractPath '13.binlog'
+    $environment = @{
+        TRACEPARENT = "00-$traceId-$parentSpanId-01"
+        TRACESTATE = ''
+        MSBUILD_OTEL_TRACEPARENT = "00-$traceId-$parentSpanId-01"
+        MSBUILD_OTEL_TRACESTATE = ''
+        GITHUB_ACTIONS = 'true'
+        GITHUB_WORKFLOW = 'OpenTelemetry smoke test'
+        GITHUB_RUN_ID = '9753949763'
+        GITHUB_RUN_ATTEMPT = '2'
+        GITHUB_SERVER_URL = 'https://github.com'
+        GITHUB_REPOSITORY = 'opentelemetry/semantic-conventions'
+        GITHUB_SHA = '9d59409acf479dfa0df1aa568182e43e43df8bbe'
+        GITHUB_REF_NAME = 'main'
+        GITHUB_REF_TYPE = 'branch'
+        RUNNER_ID = '42'
+        RUNNER_NAME = 'Smoke runner'
+    }
+    $originalEnvironment = @{}
+    foreach ($name in $environment.Keys) {
+        $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+    }
+
+    try {
+        $output = (& dotnet msbuild $fixture -t:AotSmoke -nr:false $consoleDeclaration "-bl:$liveBinlog" 2>&1 | Out-String)
+    }
+    finally {
+        foreach ($name in $environment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $originalEnvironment[$name], 'Process')
+        }
+    }
+
     if ($LASTEXITCODE -ne 0) {
         throw "MSBuild could not run with the bundled logger (exit code $LASTEXITCODE).`n$output"
     }
 
     $liveSpanNames = [regex]::Matches($output, '(?m)^Activity\.DisplayName:\s*(.+?)\s*$') |
         ForEach-Object { $_.Groups[1].Value }
-    $missingSpanNames = (@('build') + $requiredSpanNames) | Where-Object { $_ -notin $liveSpanNames }
+    $missingSpanNames = (@('MSBuild') + $requiredSpanNames) | Where-Object { $_ -notin $liveSpanNames }
     if ($missingSpanNames.Count -gt 0) {
         throw "The live logger did not emit the expected spans: $($missingSpanNames -join ', ').`n$output"
     }
 
-    Write-Host "The bundled logger exported the live build, target, and task spans."
+    foreach ($expected in @(
+        "Activity.TraceId:            $traceId",
+        "Activity.ParentSpanId:       $parentSpanId",
+        'cicd.pipeline.name: OpenTelemetry smoke test',
+        'cicd.pipeline.run.id: 9753949763/2',
+        'vcs.repository.url.full: https://github.com/opentelemetry/semantic-conventions',
+        "vcs.ref.head.revision: $($environment.GITHUB_SHA)",
+        'vcs.ref.head.name: main',
+        'vcs.ref.type: branch',
+        'code.file.path:',
+        'msbuild.task.name: Message',
+        'Activity.Kind:               Internal'
+    )) {
+        if ($output -notlike "*$expected*") {
+            throw "The live logger output was missing expected OpenTelemetry context '$expected'.`n$output"
+        }
+    }
+
+    $failedBinlog = Join-Path $extractPath '14.binlog'
+    $previousGithubActions = [Environment]::GetEnvironmentVariable('GITHUB_ACTIONS', 'Process')
+    [Environment]::SetEnvironmentVariable('GITHUB_ACTIONS', 'true', 'Process')
+    try {
+        $failureOutput = (& dotnet msbuild $fixture -t:FailingTask -nr:false $consoleDeclaration "-bl:$failedBinlog" 2>&1 | Out-String)
+        $failureExitCode = $LASTEXITCODE
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable('GITHUB_ACTIONS', $previousGithubActions, 'Process')
+    }
+
+    if ($failureExitCode -eq 0) {
+        throw "The failing fixture unexpectedly succeeded.`n$failureOutput"
+    }
+
+    foreach ($expected in @(
+        'Activity\.DisplayName:\s+MSBuild\b',
+        'StatusCode:\s+Error\b',
+        'error\.type:\s+MSB9999\b',
+        'msbuild\.error\.code:\s+MSB9999\b',
+        'msbuild\.target\.result:\s+failure\b',
+        'Activity\.DisplayName:\s+MSBuild Task\b',
+        'cicd\.pipeline\.task\.run\.result:\s+failure\b'
+    )) {
+        if ($failureOutput -notmatch $expected) {
+            throw "The failed build output was missing expected error telemetry matching '$expected'.`n$failureOutput"
+        }
+    }
+
+    Write-Host "Live and replay exports preserve trace context, CI/VCS metadata, and MSBuild failure status."
+    $testPassed = $true
 }
 finally {
-    if (Test-Path -LiteralPath $extractPath) {
+    if ($testPassed -and (Test-Path -LiteralPath $extractPath)) {
         Remove-Item -LiteralPath $extractPath -Recurse -Force
+    }
+    elseif (Test-Path -LiteralPath $extractPath) {
+        Write-Warning "Smoke test artifacts were preserved at '$extractPath'."
     }
 }

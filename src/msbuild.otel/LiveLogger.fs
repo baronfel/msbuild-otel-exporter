@@ -9,6 +9,7 @@ type private LoggerSubscription =
     { EventSource: IEventSource
       Handler: AnyEventHandler
       Construction: Construction
+      Context: BuildContext
       UseConsole: bool }
 
 type LiveLogger() =
@@ -17,6 +18,11 @@ type LiveLogger() =
     let mutable subscription = None
 
     override this.Initialize(eventSource) =
+        let context =
+            match BuildContext.fromEnvironment () with
+            | Ok context -> context
+            | Error message -> raise (LoggerException message)
+
         let useConsole =
             match this.Parameters with
             | null
@@ -61,6 +67,7 @@ type LiveLogger() =
                 { EventSource = eventSource
                   Handler = handler
                   Construction = construction
+                  Context = context
                   UseConsole = useConsole }
 
     override _.Shutdown() =
@@ -81,6 +88,12 @@ type LiveLogger() =
                 let version = string (typeof<LiveLogger>.Assembly.GetName().Version)
 
                 use provider =
-                    Export.createProvider serviceName version active.UseConsole (not active.UseConsole) ignore
+                    Export.createProvider
+                        active.Context
+                        serviceName
+                        version
+                        active.UseConsole
+                        (not active.UseConsole)
+                        ignore
 
-                Export.upload provider active.Construction.Build
+                Export.upload active.Context provider active.Construction.Build

@@ -51,27 +51,32 @@ root.SetAction (fun parseResult ->
         Console.Error.WriteLine($"MSBuild binary log '{filePath.FullName}' does not exist.")
         1
     else
-        let serviceName = parseResult.GetValue serviceNameOption
-        let useConsole = parseResult.GetValue consoleOption
-        let useOtlp = not (isNull (parseResult.GetResult oltpEndpointOption))
+        match BuildContext.fromEnvironment () with
+        | Error message ->
+            Console.Error.WriteLine message
+            2
+        | Ok buildContext ->
+            let serviceName = parseResult.GetValue serviceNameOption
+            let useConsole = parseResult.GetValue consoleOption
+            let useOtlp = not (isNull (parseResult.GetResult oltpEndpointOption))
 
-        let oltpHeaders =
-            parseResult.GetValue oltpHeaderOption
-            |> Option.ofObj
-            |> Option.defaultValue [||]
+            let oltpHeaders =
+                parseResult.GetValue oltpHeaderOption
+                |> Option.ofObj
+                |> Option.defaultValue [||]
 
-        let configureOtlp =
-            Action<OtlpExporterOptions> (fun o ->
-                o.Endpoint <- Uri(parseResult.GetValue oltpEndpointOption)
-                o.Headers <- String.concat "," oltpHeaders)
+            let configureOtlp =
+                Action<OtlpExporterOptions> (fun o ->
+                    o.Endpoint <- Uri(parseResult.GetValue oltpEndpointOption)
+                    o.Headers <- String.concat "," oltpHeaders)
 
-        use provider =
-            Export.createProvider serviceName version useConsole useOtlp configureOtlp
+            use provider =
+                Export.createProvider buildContext serviceName version useConsole useOtlp configureOtlp
 
-        Ingest.read filePath.FullName
-        |> Export.upload provider
+            Ingest.read filePath.FullName
+            |> Export.upload buildContext provider
 
-        0)
+            0)
 
 let logger =
     Command("logger", "Print the MSBuild logger argument for the bundled OpenTelemetry logger.")

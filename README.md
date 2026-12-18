@@ -52,6 +52,10 @@ dotnet build "$(msbsl-otel logger --console)"
 The logger collects build events in memory and exports spans when the build ends. It does not need a binary log.
 Omit `--console` to export through OTLP. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to select the collector.
 The logger also reads `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_SERVICE_NAME`.
+Set `TRACEPARENT` and, optionally, `TRACESTATE` to link exported spans to a W3C trace.
+For live builds that rewrite those variables, set `MSBUILD_OTEL_TRACEPARENT` and optionally `MSBUILD_OTEL_TRACESTATE` to preserve the caller's parent context.
+The tool adds CI and VCS resource attributes when it detects GitHub Actions or Azure Pipelines.
+For other CI systems, set their resource attributes with `OTEL_RESOURCE_ATTRIBUTES`.
 
 ## Publishing
 

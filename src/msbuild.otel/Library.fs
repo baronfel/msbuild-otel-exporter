@@ -36,13 +36,17 @@ module Ingest =
 
     let inline tag name (value: obj) (a: Activity) = a.AddTag(name, value)
 
-    let rawFilePath p = tag "code.filepath" p
+    let rawFilePath p = tag "code.file.path" p
 
-    let sourceFilePath (x: #IHasSourceFile) = rawFilePath x.SourceFilePath
+    let sourceFilePath (x: #IHasSourceFile) =
+        if String.IsNullOrWhiteSpace x.SourceFilePath then
+            id
+        else
+            rawFilePath x.SourceFilePath
 
-    let lineNumber (x: #IHasLineNumber) = tag "code.lineno" x.LineNumber
+    let lineNumber (x: #IHasLineNumber) = tag "code.line.number" x.LineNumber
 
-    let inline columnNumber x a = tag "code.colno" (column x) a
+    let inline columnNumber x a = tag "code.column.number" (column x) a
 
     let setType x =
         let value =
@@ -78,31 +82,91 @@ module Ingest =
 
     let private MyActivitySource = new ActivitySource("msbuild")
 
-    let private activityForBuild (b: Build) =
-        let globalTags: Map<string, obj> = Map [ "code.filepath", b.LogFilePath ]
+    let private errorsIn (node: TreeNode) =
+        let rec visit (current: TreeNode) =
+            seq {
+                for child in current.Children do
+                    match child with
+                    | :? Error as error -> yield error
+                    | :? TreeNode as child -> yield! visit child
+                    | _ -> ()
+            }
+
+        visit node
+
+    let private firstError node = errorsIn node |> Seq.tryHead
+
+    let private markFailure scope (error: Error option) (activity: Activity) =
+        let errorType, errorCode =
+            error
+            |> Option.bind (fun error -> Option.ofObj error.Code)
+            |> function
+                | Some code -> code, Some code
+                | None -> $"msbuild.{scope}_failed", None
+
+        activity.AddTag("error.type", errorType) |> ignore
+
+        errorCode
+        |> Option.iter (fun code ->
+            activity.AddTag("msbuild.error.code", code)
+            |> ignore)
+
+        activity.SetStatus(ActivityStatusCode.Error, $"MSBuild {scope} failed")
+        |> ignore
+
+        activity
+
+    let private activityForBuild (context: BuildContext) (b: Build) =
+        let globalTags =
+            [ Option.map (fun path -> "code.file.path", box path) (Option.ofObj b.LogFilePath)
+              Option.map (fun version -> "msbuild.version", box version) (Option.ofObj b.MSBuildVersion) ]
+            |> List.choose id
+            |> Map
 
         let a =
-            MyActivitySource.CreateActivity("build", ActivityKind.Producer, ActivityContext(), tags = globalTags)
+            match context.Parent with
+            | Some parent ->
+                MyActivitySource.CreateActivity("MSBuild", ActivityKind.Internal, parent, tags = globalTags)
+            | None when isNull Activity.Current ->
+                MyActivitySource.CreateActivity("MSBuild", ActivityKind.Internal, ActivityContext(), tags = globalTags)
+            | None ->
+                MyActivitySource.CreateActivity(
+                    "MSBuild",
+                    ActivityKind.Internal,
+                    Activity.Current.Context,
+                    tags = globalTags
+                )
             |> addTimeBounds b
-            |> start
 
-        a.SetStatus(
-            if b.Succeeded then
-                ActivityStatusCode.Ok
-            else
-                ActivityStatusCode.Error
-        )
-        |> ignore
+        if context.IsCi then
+            a.AddTag("cicd.pipeline.task.name", "MSBuild")
+            |> ignore
+
+            a.AddTag(
+                "cicd.pipeline.task.run.result",
+                if b.Succeeded then
+                    "success"
+                else
+                    "failure"
+            )
+            |> ignore
+
+        if not b.Succeeded then
+            markFailure "build" (Option.ofObj b.FirstError) a
+            |> ignore
+
+        a |> start |> ignore
 
         Activity.Current <- a
         a
 
     let rec private logImport e (i: Import) =
         use iActivity =
-            MyActivitySource.CreateActivity($"Importing {i.ImportedProjectFilePath}", ActivityKind.Producer)
+            MyActivitySource.CreateActivity("MSBuild Import", ActivityKind.Internal)
             |> rawFilePath i.ImportedProjectFilePath
             |> lineNumber i
             |> columnNumber i
+            |> tag "msbuild.import.path" i.ImportedProjectFilePath
             |> addTimeBounds e
             |> setType Import
             |> start
@@ -114,10 +178,11 @@ module Ingest =
 
     and private logNoImport e (i: NoImport) =
         use iActivity =
-            MyActivitySource.CreateActivity($"Skip importing {i.Text}", ActivityKind.Producer)
+            MyActivitySource.CreateActivity("MSBuild Import", ActivityKind.Internal)
             |> sourceFilePath i
             |> lineNumber i
             |> columnNumber i
+            |> tag "msbuild.import.skipped" true
             |> addTimeBounds e
             |> setType NoImport
             |> start
@@ -146,9 +211,10 @@ module Ingest =
 
     let private logEvaluation (e: ProjectEvaluation) =
         use eActivity =
-            MyActivitySource.CreateActivity($"Evaluate {e.Name}", ActivityKind.Producer)
+            MyActivitySource.CreateActivity("MSBuild Project Evaluation", ActivityKind.Internal)
             |> addTimeBounds e
             |> sourceFilePath e
+            |> tag "msbuild.project.file.path" e.Name
             |> start
 
         if e.ImportsFolder.HasChildren then
@@ -259,21 +325,40 @@ module Ingest =
         use tActivity =
             match task with
             | Task task ->
-                MyActivitySource.CreateActivity($"{task.Name}", ActivityKind.Producer)
-                |> addTimeBounds task
-                |> sourceFilePath task
-                |> lineNumber task
-                |> setType NodeType.Task
-                |> tag "task.assembly" task.FromAssembly
-                |> start
+                let activity =
+                    MyActivitySource.CreateActivity("MSBuild Task", ActivityKind.Internal)
+                    |> addTimeBounds task
+                    |> sourceFilePath task
+                    |> lineNumber task
+                    |> setType NodeType.Task
+                    |> tag "msbuild.task.name" task.Name
+                    |> tag "msbuild.task.assembly" task.FromAssembly
+
+                let error = firstError task
+
+                activity.AddTag(
+                    "msbuild.task.result",
+                    if error.IsSome then
+                        "failure"
+                    else
+                        "success"
+                )
+                |> ignore
+
+                error
+                |> Option.iter (fun error -> markFailure "task" (Some error) activity |> ignore)
+
+                activity |> start
             | SkippedTask details ->
                 // the message task doesn't have a start time, so we use the start time of the target to prevent the display from going all wonky
                 let fakeBounds =
                     { StartTime = t.StartTime + TimeSpan.FromTicks 1
                       EndTime = t.StartTime + TimeSpan.FromTicks 2 }
 
-                MyActivitySource.CreateActivity(details.Name, ActivityKind.Producer)
+                MyActivitySource.CreateActivity("MSBuild Task", ActivityKind.Internal)
                 |> setType NodeType.Task
+                |> tag "msbuild.task.name" details.Name
+                |> tag "msbuild.task.result" "skip"
                 |> tag "skiptask.condition" details.Condition
                 |> tag "skiptask.condition.evaluation" details.Evaluation
                 |> addTimeBounds fakeBounds
@@ -283,34 +368,63 @@ module Ingest =
 
     let logTarget (t: Target) =
         use tActivity =
-            MyActivitySource.CreateActivity($"{t.Name}", ActivityKind.Producer)
-            |> addTimeBounds t
-            |> sourceFilePath t
-            |> setType Target
-            |> start
+            let activity =
+                MyActivitySource.CreateActivity("MSBuild Target", ActivityKind.Internal)
+                |> addTimeBounds t
+                |> sourceFilePath t
+                |> tag "msbuild.target.name" t.Name
+                |> setType Target
+
+            if t.Skipped then
+                activity.AddTag("msbuild.target.result", "skip")
+                |> ignore
+            elif not t.Succeeded then
+                activity.AddTag("msbuild.target.result", "failure")
+                |> ignore
+
+                firstError t
+                |> fun error -> markFailure "target" error activity |> ignore
+            else
+                activity.AddTag("msbuild.target.result", "success")
+                |> ignore
+
+            activity |> start
         // todo: log inputs as tags?
         for task in t.Tasks do
             logTask t task
 
     let logProject (p: Project) =
-        let targetName =
-            if String.IsNullOrEmpty p.TargetsText then
-                p.Targets
-                |> Seq.filter (function
-                    | t -> not (t.Name.StartsWith "_"))
-                |> Seq.tryLast
-                |> Option.map (fun t -> t.Name)
-                |> Option.defaultValue "<Unknown>"
-            else
-                p.TargetsText
-
-        let name = $"Execute {targetName} for {p.SourceFilePath}"
-
         use projectActivity =
-            MyActivitySource.CreateActivity(name, ActivityKind.Producer)
-            |> addTimeBounds p
-            |> sourceFilePath p
-            |> start
+            let activity =
+                MyActivitySource.CreateActivity("MSBuild Project", ActivityKind.Internal)
+                |> addTimeBounds p
+                |> sourceFilePath p
+                |> tag "msbuild.project.file.path" p.SourceFilePath
+                |> tag "msbuild.project.targets" p.TargetsText
+
+            let failedTarget =
+                p.Targets
+                |> Seq.tryFind (fun target -> not target.Succeeded && not target.Skipped)
+
+            match failedTarget, firstError p with
+            | Some target, error ->
+                activity.AddTag("msbuild.project.result", "failure")
+                |> ignore
+
+                (error
+                 |> Option.orElseWith (fun () -> firstError target))
+                |> fun error -> markFailure "project" error activity |> ignore
+            | None, Some error ->
+                activity.AddTag("msbuild.project.result", "failure")
+                |> ignore
+
+                markFailure "project" (Some error) activity
+                |> ignore
+            | None, None ->
+                activity.AddTag("msbuild.project.result", "success")
+                |> ignore
+
+            activity |> start
         // todo: log items as tags?
         // todo: log properties as tags?
         for target in p.Targets do
@@ -328,7 +442,7 @@ module Ingest =
                   EndTime = lastExec.EndTime }
 
             use execActivity =
-                MyActivitySource.CreateActivity("Execution", ActivityKind.Producer)
+                MyActivitySource.CreateActivity("MSBuild Execution", ActivityKind.Internal)
                 |> addTimeBounds bounds
                 |> start
 
@@ -338,8 +452,8 @@ module Ingest =
         ()
 
 
-    let upload (b: Build) =
-        use rootActivity = activityForBuild b
+    let upload (context: BuildContext) (b: Build) =
+        use rootActivity = activityForBuild context b
 
         logEvaluations b.EvaluationFolder
 

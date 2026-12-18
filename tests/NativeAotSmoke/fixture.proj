@@ -2,4 +2,8 @@
   <Target Name="AotSmoke">
     <Message Text="Native AOT binlog ingestion fixture" Importance="High" />
   </Target>
+
+  <Target Name="FailingTask">
+    <Error Text="Intentional logger failure fixture" Code="MSB9999" />
+  </Target>
 </Project>
