@@ -2,10 +2,18 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-18
+
 ### Added
 
 - Bundle a managed MSBuild logger in the Native AOT tool packages.
 - Add `msbsl-otel logger` to print the MSBuild logger argument for live builds.
+- Add minimum span duration filtering to binary log replay and the live logger.
+- Add opt-in MSBuild evaluation profiling and export pass durations and expensive locations.
+- Add NuGet restore profiling for project outcomes, no-op restores, concurrency, and HTTP activity.
+- Export OpenTelemetry duration metrics and diagnostic logs alongside traces.
+- Allow the CLI and live logger to independently enable or disable traces, metrics, and logs.
+- Use the filtered binary log reader for all replay exports.
 
 ### Changed
 
